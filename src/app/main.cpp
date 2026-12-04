@@ -404,9 +404,21 @@ std::wstring ControlText(HWND window,int id) {
     HWND control=GetDlgItem(window,id);int length=GetWindowTextLengthW(control);
     std::wstring value(length+1,L'\0');GetWindowTextW(control,value.data(),length+1);value.resize(length);return value;
 }
+std::wstring NormalizeLineBreaks(const std::wstring& text,bool windows) {
+    std::wstring result;
+    result.reserve(text.size());
+    for(size_t index=0;index<text.size();++index) {
+        wchar_t ch=text[index];
+        if(ch==L'\r'||ch==L'\n') {
+            if(ch==L'\r'&&index+1<text.size()&&text[index+1]==L'\n')++index;
+            if(windows)result+=L'\r';
+            result+=L'\n';
+        }else result+=ch;
+    }
+    return result;
+}
 std::wstring EditorJson(const nlohmann::json& value) {
-    auto text=chat::Wide(value.dump(2));std::wstring result;
-    for(auto c:text){if(c==L'\n')result+=L'\r';result+=c;}return result;
+    return NormalizeLineBreaks(chat::Wide(value.dump(2)),true);
 }
 struct McpEditorState {
     std::future<std::wstring> check;
@@ -740,9 +752,7 @@ INT_PTR CALLBACK SystemPromptSettingsProc(HWND window,UINT message,WPARAM wParam
         auto editor=control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN,501,24,68,592,288);
         SendMessageW(editor,EM_SETLIMITTEXT,32768,0);
         chat::Config config;try{config=chat::LoadConfig(configDirectory,false);}catch(...){}
-        auto prompt=chat::Wide(config.systemPrompt);std::wstring display;
-        for(size_t i=0;i<prompt.size();++i){if(prompt[i]==L'\n'&&(i==0||prompt[i-1]!=L'\r'))display+=L'\r';display+=prompt[i];}
-        SetWindowTextW(editor,display.c_str());
+        SetWindowTextW(editor,NormalizeLineBreaks(chat::Wide(config.systemPrompt),true).c_str());
         control(L"BUTTON",L"Restore default",WS_TABSTOP,502,24,378,180,32);
         control(L"BUTTON",L"Save",WS_TABSTOP,IDOK,396,378,100,32);
         control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,506,378,110,32);
@@ -814,7 +824,55 @@ LRESULT CALLBACK SettingsComboProc(HWND window,UINT message,WPARAM wParam,LPARAM
     if(message==WM_NCDESTROY)RemoveWindowSubclass(window,SettingsComboProc,2);
     return result;
 }
-LRESULT CALLBACK SettingsEditProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR) {
+int SettingsFieldPadding(HWND window) {return MulDiv(8,GetDpiForWindow(window),96);}
+void PadMultilineEdit(HWND window) {
+    RECT rect{};
+    GetClientRect(window,&rect);
+    int padding=SettingsFieldPadding(window);
+    if(rect.right<=2*padding||rect.bottom<=2*padding)return;
+    // The native edit adds a 1 DIP inset to the supplied formatting rectangle.
+    int inset=padding-MulDiv(1,GetDpiForWindow(window),96);
+    InflateRect(&rect,-inset,-inset);
+    SendMessageW(window,EM_SETRECTNP,0,reinterpret_cast<LPARAM>(&rect));
+    InvalidateRect(window,nullptr,TRUE);
+}
+LRESULT CALLBACK SettingsEditProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR standalone) {
+    auto style=GetWindowLongPtrW(window,GWL_STYLE);
+    if(standalone&&!(style&ES_MULTILINE)&&message==WM_NCCALCSIZE) {
+        auto result=DefSubclassProc(window,message,wParam,lParam);
+        auto& rect=*reinterpret_cast<RECT*>(lParam);
+        auto dc=GetDC(window);
+        auto font=reinterpret_cast<HFONT>(SendMessageW(window,WM_GETFONT,0,0));
+        auto previous=font?SelectObject(dc,font):nullptr;
+        TEXTMETRICW metrics{};GetTextMetricsW(dc,&metrics);
+        if(previous)SelectObject(dc,previous);
+        ReleaseDC(window,dc);
+        LONG padding=std::clamp<LONG>((rect.bottom-rect.top-metrics.tmHeight)/2,0,SettingsFieldPadding(window));
+        InflateRect(&rect,0,-padding);
+        return result;
+    }
+    if(standalone&&!(style&ES_MULTILINE)&&message==WM_NCPAINT) {
+        auto dc=GetWindowDC(window);
+        if(dc) {
+            RECT bounds{},client{};
+            GetWindowRect(window,&bounds);GetClientRect(window,&client);
+            MapWindowPoints(window,nullptr,reinterpret_cast<POINT*>(&client),2);
+            OffsetRect(&client,-bounds.left,-bounds.top);
+            OffsetRect(&bounds,-bounds.left,-bounds.top);
+            ExcludeClipRect(dc,client.left,client.top,client.right,client.bottom);
+            Fill(dc,bounds,Surface);
+            ReleaseDC(window,dc);
+        }
+        return 0;
+    }
+    if(message==WM_GETDLGCODE&&(style&ES_MULTILINE)&&(style&ES_WANTRETURN)&&wParam==VK_RETURN) {
+        return DefSubclassProc(window,message,wParam,lParam)|DLGC_WANTMESSAGE;
+    }
+    if(message==WM_SIZE&&(style&ES_MULTILINE)) {
+        auto result=DefSubclassProc(window,message,wParam,lParam);
+        PadMultilineEdit(window);
+        return result;
+    }
     if(message==WM_KEYDOWN&&(GetKeyState(VK_CONTROL)&0x8000)&&!(GetKeyState(VK_MENU)&0x8000)) {
         UINT action=wParam=='A'?EM_SETSEL:wParam=='C'?WM_COPY:wParam=='X'?WM_CUT:wParam=='V'?WM_PASTE:wParam=='Z'?WM_UNDO:0;
         if(action){SendMessageW(window,action,0,wParam=='A'?-1:0);return 0;}
@@ -849,6 +907,9 @@ LRESULT CALLBACK SettingsCheckboxProc(HWND window,UINT message,WPARAM wParam,LPA
     return result;
 }
 LRESULT CALLBACK SettingsPageProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR) {
+    if(message==WM_COMMAND&&(LOWORD(wParam)==IDOK||LOWORD(wParam)==IDCANCEL)) {
+        return SendMessageW(GetParent(window),WM_COMMAND,wParam,lParam);
+    }
     if(message==WM_ERASEBKGND) {
         auto dc=reinterpret_cast<HDC>(wParam);RECT client{};GetClientRect(window,&client);Fill(dc,client,ModalBody);
         for(auto child=GetWindow(window,GW_CHILD);child;child=GetWindow(child,GW_HWNDNEXT)) {
@@ -888,13 +949,17 @@ LRESULT CALLBACK SettingsPageProc(HWND window,UINT message,WPARAM wParam,LPARAM 
 }
 constexpr int WatchSettingsTab=120;
 constexpr int WatchIntervalField=601;
+constexpr int ToolAccessTab=121;
+constexpr int PowerShellAccess=701,ComputerAccess=702,McpAccess=703;
+constexpr int SettingsTabs[]={105,106,107,110,WatchSettingsTab,ToolAccessTab};
 const wchar_t* SettingsTabLabel(int id) {
     switch(id) {
     case 105:return L"Provider";
     case 106:return L"MCP";
     case 107:return L"Computer Control";
     case 110:return L"System Prompt";
-    default:return L"Watch Mode";
+    case WatchSettingsTab:return L"Watch Mode";
+    default:return L"Tool Access";
     }
 }
 INT_PTR CALLBACK WatchSettingsProc(HWND window,UINT message,WPARAM,LPARAM) {
@@ -915,12 +980,38 @@ INT_PTR CALLBACK WatchSettingsProc(HWND window,UINT message,WPARAM,LPARAM) {
     control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,464,96,36);
     return TRUE;
 }
+chat::ToolAccess ReadToolAccess(HWND page) {
+    return {IsDlgButtonChecked(page,PowerShellAccess)==BST_CHECKED,IsDlgButtonChecked(page,ComputerAccess)==BST_CHECKED,IsDlgButtonChecked(page,McpAccess)==BST_CHECKED};
+}
+INT_PTR CALLBACK ToolAccessSettingsProc(HWND window,UINT message,WPARAM,LPARAM) {
+    if(message!=WM_INITDIALOG)return FALSE;
+    auto scale=[&](int value){return MulDiv(value,GetDpiForWindow(window),96);};
+    auto control=[&](const wchar_t* type,const wchar_t* text,DWORD style,int id,int y,int width,int height){
+        auto child=CreateWindowW(type,text,WS_CHILD|WS_VISIBLE|style,scale(24),scale(y),scale(width),scale(height),window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
+        SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(bodyFont),TRUE);
+    };
+    chat::ToolAccess access;
+    try{access=chat::LoadConfig(configDirectory).toolAccess;}catch(...){}
+    control(L"STATIC",L"Choose which tools the model can use.",0,0,24,592,24);
+    constexpr DWORD checkbox=WS_TABSTOP|BS_AUTOCHECKBOX;
+    control(L"BUTTON",L"PowerShell",checkbox,PowerShellAccess,64,592,32);
+    control(L"BUTTON",L"Computer (screenshots, mouse, and keyboard)",checkbox,ComputerAccess,108,592,32);
+    control(L"BUTTON",L"MCP tools",checkbox,McpAccess,152,592,32);
+    CheckDlgButton(window,PowerShellAccess,access.powershell?BST_CHECKED:BST_UNCHECKED);
+    CheckDlgButton(window,ComputerAccess,access.computer?BST_CHECKED:BST_UNCHECKED);
+    CheckDlgButton(window,McpAccess,access.mcp?BST_CHECKED:BST_UNCHECKED);
+    control(L"STATIC",L"Watch mode requires Computer access.",0,0,208,592,24);
+    control(L"BUTTON",L"Save",WS_TABSTOP,IDOK,420,100,36);
+    control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,464,96,36);
+    return TRUE;
+}
 struct SettingsTabsState {
-    HWND provider=nullptr,mcp=nullptr,computer=nullptr,prompt=nullptr,watch=nullptr;
+    HWND provider=nullptr,mcp=nullptr,computer=nullptr,prompt=nullptr,watch=nullptr,tools=nullptr;
     int selected=105;
     std::wstring url,key,model,mcpText,modelTurns,toolCalls,systemPrompt,authHeader,modelsUrl,tokenLimitField;
     bool streamUsage=true;
     std::wstring watchInterval;
+    chat::ToolAccess toolAccess;
 };
 INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
     auto state=reinterpret_cast<SettingsTabsState*>(GetWindowLongPtrW(window,DWLP_USER));
@@ -929,10 +1020,10 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
         state=new SettingsTabsState;SetWindowLongPtrW(window,DWLP_USER,reinterpret_cast<LONG_PTR>(state));
         auto scale=[&](int n){return MulDiv(n,GetDpiForWindow(window),96);};
         RECT client{};GetClientRect(window,&client);
-        const int tabs[]={105,106,107,110,WatchSettingsTab};
         int gutter=scale(24),gap=scale(8);
-        int tabWidth=(client.right-2*gutter-4*gap)/5,tabLeft=gutter;
-        for(int id:tabs) {
+        const int count=static_cast<int>(std::size(SettingsTabs));
+        int tabWidth=(client.right-2*gutter-(count-1)*gap)/count,tabLeft=gutter;
+        for(int id:SettingsTabs) {
             auto button=CreateWindowW(L"BUTTON",SettingsTabLabel(id),WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,tabLeft,scale(Header+24),tabWidth,scale(40),window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
             SetWindowLongPtrW(button,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(ButtonProc));
             tabLeft+=tabWidth+gap;
@@ -943,12 +1034,14 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
             auto child=CreateDialogIndirectParamW(GetModuleHandleW(nullptr),&dialog.dialog,window,proc,0);
             if(!child)return child;
             SetWindowSubclass(child,SettingsPageProc,1,0);
+            MoveWindow(child,0,scale(Header+72),client.right,scale(524),TRUE);
+            struct PageLayout { HWND page; LONG width,contentLeft; } pageLayout{child,client.right,std::max(0L,(client.right-scale(640))/2)};
             // Keep controls at their designed DIP size, using the app's shared typography.
-            EnumChildWindows(child,[](HWND control,LPARAM parent)->BOOL {
-                auto page=reinterpret_cast<HWND>(parent);if(GetParent(control)!=page)return TRUE;
+            EnumChildWindows(child,[](HWND control,LPARAM context)->BOOL {
+                const auto& placement=*reinterpret_cast<const PageLayout*>(context);
+                auto page=placement.page;if(GetParent(control)!=page)return TRUE;
                 RECT rect{};GetWindowRect(control,&rect);
                 wchar_t type[32]{};GetClassNameW(control,type,32);
-                if(lstrcmpiW(type,L"COMBOBOX")==0)SendMessageW(control,CB_GETDROPPEDCONTROLRECT,0,reinterpret_cast<LPARAM>(&rect));
                 if(lstrcmpiW(type,L"BUTTON")==0&&(GetWindowLongPtrW(control,GWL_STYLE)&BS_TYPEMASK)!=BS_AUTOCHECKBOX) {
                     auto style=GetWindowLongPtrW(control,GWL_STYLE);
                     SetWindowLongPtrW(control,GWL_STYLE,(style&~BS_TYPEMASK)|BS_OWNERDRAW);
@@ -958,18 +1051,30 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 if(lstrcmpiW(type,L"EDIT")==0) {
                     SetWindowTheme(control,L"DarkMode_Explorer",nullptr);
                     SetWindowSubclass(control,SettingsScrollProc,3,0);
-                    SetWindowSubclass(control,SettingsEditProc,1,0);
+                    SetWindowSubclass(control,SettingsEditProc,1,1);
                     SetWindowLongPtrW(control,GWL_EXSTYLE,GetWindowLongPtrW(control,GWL_EXSTYLE)&~WS_EX_CLIENTEDGE);
                     SetWindowLongPtrW(control,GWL_STYLE,(GetWindowLongPtrW(control,GWL_STYLE)&~WS_BORDER)|ES_NOHIDESEL);
                     SetWindowPos(control,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_FRAMECHANGED);
-                    SendMessageW(control,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(Px(8),Px(8)));
+                    if(GetWindowLongPtrW(control,GWL_STYLE)&ES_MULTILINE)PadMultilineEdit(control);
+                    else {
+                        auto padding=SettingsFieldPadding(control);
+                        SendMessageW(control,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(padding,padding));
+                    }
                 }
                 if(lstrcmpiW(type,L"COMBOBOX")==0) {
                     SetWindowTheme(control,L"DarkMode_CFD",nullptr);
                     SetWindowSubclass(control,SettingsComboProc,2,0);
                     COMBOBOXINFO info{sizeof(info)};
                     if(GetComboBoxInfo(control,&info)) {
-                        if(info.hwndItem){SetWindowTheme(info.hwndItem,L"DarkMode_Explorer",nullptr);SetWindowSubclass(info.hwndItem,SettingsEditProc,1,0);}
+                        if(info.hwndItem){
+                            SetWindowTheme(info.hwndItem,L"DarkMode_Explorer",nullptr);
+                            SetWindowSubclass(info.hwndItem,SettingsEditProc,1,0);
+                            if((GetWindowLongPtrW(control,GWL_STYLE)&CBS_DROPDOWNLIST)==CBS_DROPDOWN) {
+                                auto padding=SettingsFieldPadding(control);
+                                auto left=std::max<LONG>(0,padding-info.rcItem.left);
+                                SendMessageW(info.hwndItem,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(left,padding));
+                            }
+                        }
                         if(info.hwndList){SetWindowTheme(info.hwndList,L"DarkMode_Explorer",nullptr);SetWindowSubclass(info.hwndList,SettingsScrollProc,3,0);}
                     }
                 }
@@ -977,31 +1082,42 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 int id=GetDlgCtrlID(control);
                 if(id==IDOK||id==IDCANCEL) {
                     auto scale=[&](int n){return MulDiv(n,GetDpiForWindow(page),96);};
-                    MoveWindow(control,scale(id==IDOK?516:404),scale(464),scale(id==IDOK?100:96),scale(36),TRUE);
+                    int saveLeft=placement.width-scale(24)-scale(100);
+                    int left=id==IDOK?saveLeft:saveLeft-scale(16)-scale(96);
+                    MoveWindow(control,left,scale(464),scale(id==IDOK?100:96),scale(36),TRUE);
+                }else if(placement.contentLeft>0) {
+                    SetWindowPos(control,nullptr,rect.left+placement.contentLeft,rect.top,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE);
                 }
                 return TRUE;
-            },reinterpret_cast<LPARAM>(child));
-            int pageWidth=scale(640);
-            MoveWindow(child,std::max(0L,(client.right-pageWidth)/2),scale(Header+72),pageWidth,scale(524),TRUE);return child;
+            },reinterpret_cast<LPARAM>(&pageLayout));
+            return child;
         };
         state->provider=page(ProviderSettingsProc);state->mcp=page(McpSettingsProc);state->computer=page(ComputerSettingsProc);state->prompt=page(SystemPromptSettingsProc);
         state->watch=page(WatchSettingsProc);
-        if(!state->provider||!state->mcp||!state->computer||!state->prompt||!state->watch){EndDialog(window,IDCANCEL);return TRUE;}
+        state->tools=page(ToolAccessSettingsProc);
+        if(!state->provider||!state->mcp||!state->computer||!state->prompt||!state->watch||!state->tools){EndDialog(window,IDCANCEL);return TRUE;}
         state->url=ControlText(state->provider,101);state->key=ControlText(state->provider,102);state->model=ControlText(state->provider,103);state->mcpText=ControlText(state->mcp,201);
         state->tokenLimitField=ControlText(state->provider,113);state->streamUsage=IsDlgButtonChecked(state->provider,114)==BST_CHECKED;
         state->authHeader=ControlText(state->provider,111);state->modelsUrl=ControlText(state->provider,112);
         state->systemPrompt=ControlText(state->prompt,501);
         state->modelTurns=ControlText(state->provider,108);state->toolCalls=ControlText(state->provider,109);
         state->watchInterval=ControlText(state->watch,WatchIntervalField);
+        state->toolAccess=ReadToolAccess(state->tools);
         ShowWindow(state->provider,SW_SHOW);ShowWindow(state->mcp,SW_HIDE);SetFocus(GetDlgItem(state->provider,101));return FALSE;
     }
     if(message==WM_COMMAND&&state) {
         int id=LOWORD(wParam);
-        if(id==105||id==106||id==107||id==110||id==WatchSettingsTab) {
-            state->selected=id;ShowWindow(state->provider,id==105?SW_SHOW:SW_HIDE);ShowWindow(state->mcp,id==106?SW_SHOW:SW_HIDE);ShowWindow(state->computer,id==107?SW_SHOW:SW_HIDE);ShowWindow(state->prompt,id==110?SW_SHOW:SW_HIDE);
-            ShowWindow(state->watch,id==WatchSettingsTab?SW_SHOW:SW_HIDE);
-            for(int tab:{105,106,107,110,WatchSettingsTab})InvalidateRect(GetDlgItem(window,tab),nullptr,TRUE);
-            SetFocus(GetDlgItem(id==105?state->provider:id==106?state->mcp:id==107?state->computer:id==110?state->prompt:state->watch,id==105?101:id==106?201:id==107?401:id==110?501:WatchIntervalField));return TRUE;
+        auto tab=std::find(std::begin(SettingsTabs),std::end(SettingsTabs),id);
+        if(tab!=std::end(SettingsTabs)) {
+            const HWND pages[]={state->provider,state->mcp,state->computer,state->prompt,state->watch,state->tools};
+            const int fields[]={101,201,401,501,WatchIntervalField,PowerShellAccess};
+            state->selected=id;
+            for(size_t index=0;index<std::size(SettingsTabs);++index) {
+                ShowWindow(pages[index],SettingsTabs[index]==id?SW_SHOW:SW_HIDE);
+                InvalidateRect(GetDlgItem(window,SettingsTabs[index]),nullptr,TRUE);
+            }
+            auto index=tab-std::begin(SettingsTabs);
+            SetFocus(GetDlgItem(pages[index],fields[index]));return TRUE;
         }
         if(id==IDCANCEL){EndDialog(window,IDCANCEL);return TRUE;}
         if(id==IDOK) {
@@ -1026,17 +1142,19 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 chat::Config config;config.url=chat::Utf8(url);config.key=chat::Utf8(key);config.model=chat::Utf8(model);
                 config.tokenLimitField=chat::Utf8(tokenLimitField);config.streamUsage=streamUsage;
                 config.authHeader=chat::Utf8(authHeader);config.modelsUrl=chat::Utf8(modelsUrl);
-                config.maxModelTurns=turns;config.maxToolCalls=calls;config.systemPrompt=chat::Utf8(systemPrompt);
+                config.maxModelTurns=turns;config.maxToolCalls=calls;config.systemPrompt=chat::Utf8(NormalizeLineBreaks(systemPrompt,false));
                 config.watchIntervalSeconds=watchSeconds;
-                if(providerChanged||state->selected==105)chat::ValidateConfig(config);
-                if(providerChanged||state->selected==105)chat::SaveConfig(configDirectory,config);
+                config.toolAccess=ReadToolAccess(state->tools);
+                const bool accessChanged=!(config.toolAccess==state->toolAccess);
+                if(accessChanged||providerChanged||state->selected==105)chat::SaveConfig(configDirectory,config);
+                if(accessChanged&&busy)StopAgent();
                 if(mcpText!=state->mcpText||state->selected==106)chat::SaveMcpConfig(configDirectory,mcp);
                 EndDialog(window,IDOK);
             }catch(const std::exception& error){ShowModalMessage(window,chat::Wide(error.what()).c_str(),L"Could not save settings",MB_OK|MB_ICONERROR);}
             return TRUE;
         }
     }
-    if(message==WM_DRAWITEM&&state&&(wParam==105||wParam==106||wParam==107||wParam==110||wParam==WatchSettingsTab)) {
+    if(message==WM_DRAWITEM&&state&&std::find(std::begin(SettingsTabs),std::end(SettingsTabs),wParam)!=std::end(SettingsTabs)) {
         auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lParam);bool selected=state->selected==static_cast<int>(item.CtlID);
         POINT point{};GetCursorPos(&point);ScreenToClient(item.hwndItem,&point);
         Fill(item.hDC,item.rcItem,ModalBody);
@@ -1121,7 +1239,11 @@ void StopWatch(bool log) {
 void ToggleWatch() {
     if(watchEnabled){StopWatch();return;}
     if(busy){ShowModalMessage(app,L"Finish or stop the current request before starting Watch mode.",L"Watch mode",MB_OK);return;}
-    try {watchIntervalMs=static_cast<UINT>(chat::LoadConfig(configDirectory).watchIntervalSeconds)*1000;}
+    try {
+        const auto config=chat::LoadConfig(configDirectory);
+        if(!config.toolAccess.computer)throw std::runtime_error("Watch mode requires Computer access in Settings > Tool Access.");
+        watchIntervalMs=static_cast<UINT>(config.watchIntervalSeconds)*1000;
+    }
     catch(const std::exception& error){ShowModalMessage(app,chat::Wide(error.what()).c_str(),L"Watch mode",MB_OK|MB_ICONERROR);return;}
     if(!RegisterHotKey(app,WatchStopHotkey,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F8)) {
         ShowModalMessage(app,L"Ctrl+Alt+F8 is unavailable. Free that shortcut before starting Watch mode.",L"Watch mode",MB_OK|MB_ICONERROR);

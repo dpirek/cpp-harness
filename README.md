@@ -203,6 +203,8 @@ Each chat gets a unique five-character alphanumeric ID and defaults to a `.works
 
 To monitor a desktop task, enable **Watch mode** in the sidebar, send the task in the chat, and switch to the target app. Configure the delay before the first screenshot and between cycles under **Settings → Watch Mode**. Watch mode sends desktop screenshots to the selected model, uses the computer tool for mouse and keyboard input, and logs observations, action summaries, and tool results in chat. Click **Stop watch mode** or press **Ctrl+Alt+F8** to stop from another app.
 
+Use **Settings → Tool Access** to enable or disable PowerShell, Computer, and MCP tools for the model. Watch mode requires Computer access. The MCP switch applies to all configured servers, and the MCP tab controls individual servers.
+
 Window position, restored size, and maximized state are saved on close in `window-state.json` beside the other settings. Startup restores the saved bounds within an available monitor?s work area; minimized windows reopen normally (or maximized if that was their prior state). The taskbar icon uses a transparent background.
 
 The prompt supports mouse selection and a right-click editing menu, plus Ctrl+A/C/X/V/Z for select all, copy, cut, paste, and undo. Up recalls earlier sent prompts in the current chat; Down moves forward and restores the unsent draft after the newest prompt. Editing a recalled prompt starts a new draft. Shift+Up/Down and Ctrl+Up/Down retain normal text selection/navigation.

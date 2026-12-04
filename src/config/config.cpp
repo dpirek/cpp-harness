@@ -55,6 +55,7 @@ void SaveConfig(const std::filesystem::path& directory,const Config& config) {
     json["auth_header"]=config.authHeader;json["models_url"]=config.modelsUrl;
     json["token_limit_field"]=config.tokenLimitField;json["stream_usage"]=config.streamUsage;
     json["watch_interval_seconds"]=config.watchIntervalSeconds;
+    json["tool_access"]={{"powershell",config.toolAccess.powershell},{"computer",config.toolAccess.computer},{"mcp",config.toolAccess.mcp}};
     auto temporary=directory/L"provider-settings.json.tmp",destination=directory/L"provider-settings.json";
     {std::ofstream file(temporary,std::ios::binary|std::ios::trunc);file<<json.dump(2);file.flush();if(!file)throw std::runtime_error("Could not save provider settings.");}
     if(!MoveFileExW(temporary.c_str(),destination.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Could not replace provider settings.");
@@ -76,6 +77,10 @@ Config LoadConfig(const std::filesystem::path& directory,bool requireKey) {
             };
             config.maxModelTurns=readLimit("max_model_turns",8,100);config.maxToolCalls=readLimit("max_tool_calls",16,1000);
             config.watchIntervalSeconds=readLimit("watch_interval_seconds",15,3600);
+            if(json.contains("tool_access")) {
+                const auto& access=json.at("tool_access");
+                config.toolAccess={access.value("powershell",true),access.value("computer",true),access.value("mcp",true)};
+            }
             auto bytes=json.at("protected_key").get<std::vector<unsigned char>>();
             DATA_BLOB encrypted{static_cast<DWORD>(bytes.size()),bytes.data()},plain{};
             if(!CryptUnprotectData(&encrypted,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain))throw std::runtime_error("key");

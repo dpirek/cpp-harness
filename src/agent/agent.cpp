@@ -47,7 +47,7 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
     std::unique_ptr<McpClient> mcp;
     Config requestConfig=config;
     const auto& workingDirectory=workspace.empty()?directory:workspace;
-    if(!config.watchMode)try {
+    if(!config.watchMode&&config.toolAccess.mcp)try {
         mcp=std::make_unique<McpClient>(LoadMcpConfig(directory),workingDirectory,cancel,[&](const std::wstring& text){emit(UpdateKind::Tool,text);});
         requestConfig.extraTools=mcp->Definitions();
     }catch(const std::exception& error){emit(UpdateKind::Tool,Wide(error.what()));}
@@ -79,6 +79,11 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
             } else if(config.watchMode&&call.name!="computer") {
                 output={{"error","Watch mode only supports the computer tool."}};
                 emit(UpdateKind::Tool,L"Tool rejected \u00b7 "+Wide(call.name));
+            } else if((call.name=="computer"&&!config.toolAccess.computer)||(call.name=="powershell"&&!config.toolAccess.powershell)||
+                (!config.toolAccess.mcp&&call.name.rfind("mcp_",0)==0)) {
+                ++totalTools;
+                output={{"error","This tool is disabled in Settings > Tool Access."}};
+                emit(UpdateKind::Tool,L"Tool disabled \u00b7 "+Wide(call.name));
             } else if(mcp&&mcp->HasTool(call.name)) {
                 auto args=nlohmann::json::parse(call.arguments,nullptr,false);
                 if(!args.is_object())output={{"error","MCP tool arguments must be a JSON object."}};

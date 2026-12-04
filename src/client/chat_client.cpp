@@ -138,11 +138,14 @@ std::string BuildPayload(const Config& config, const std::vector<Message>& messa
         }}, {"required", Json::array({"command"})}, {"additionalProperties", false}}}
     }}};
     auto tools=Json::array();
-    if(!config.watchMode)tools.push_back(tool);
-    tools.push_back(Json::parse(ComputerDefinition()));
-    if(!config.watchMode)for(const auto& definition:config.extraTools)tools.push_back(Json::parse(definition));
-    Json payload{{"model", config.model}, {"messages", history}, {"max_tokens", 2048}, {"stream", true}, {"stream_options",{{"include_usage",true}}}, {"tools", tools}, {"tool_choice", "auto"}};
-    payload.erase("max_tokens");
+    if(!config.watchMode&&config.toolAccess.powershell)tools.push_back(tool);
+    if(config.toolAccess.computer)tools.push_back(Json::parse(ComputerDefinition()));
+    if(!config.watchMode&&config.toolAccess.mcp)for(const auto& definition:config.extraTools)tools.push_back(Json::parse(definition));
+    Json payload{{"model", config.model}, {"messages", history}, {"stream", true}, {"stream_options",{{"include_usage",true}}}};
+    if(!tools.empty()) {
+        payload["tools"]=std::move(tools);
+        payload["tool_choice"]="auto";
+    }
     if(config.tokenLimitField!="none")payload[config.tokenLimitField]=2048;
     if(!config.streamUsage)payload.erase("stream_options");
     if(hasPdf&&InferenceEndpoint(config.url).host==L"openrouter.ai")

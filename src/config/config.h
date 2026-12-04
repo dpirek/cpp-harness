@@ -5,6 +5,14 @@
 
 namespace chat {
 std::string DefaultSystemPrompt();
+struct ToolAccess {
+    bool powershell = true;
+    bool computer = true;
+    bool mcp = true;
+    bool operator==(const ToolAccess& other) const {
+        return powershell==other.powershell&&computer==other.computer&&mcp==other.mcp;
+    }
+};
 struct Config {
     std::string key;
     std::string model = "openrouter/auto";
@@ -18,6 +26,7 @@ struct Config {
     int maxToolCalls = 16;
     int watchIntervalSeconds = 15;
     bool watchMode = false; // Runtime mode, never persisted.
+    ToolAccess toolAccess;
     std::vector<std::string> extraTools; // Runtime tool definitions; never persisted.
 };
 // Saved settings override environment values, which override the UTF-8 .env file.

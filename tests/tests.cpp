@@ -155,8 +155,10 @@ int main(int argc,char** argv) {
         {std::ifstream file(directory/L"provider-settings.json");auto old=nlohmann::json::parse(file);file.close();old.erase("max_model_turns");old.erase("max_tool_calls");old.erase("system_prompt");std::ofstream out(directory/L"provider-settings.json");out<<old.dump();}
         auto legacyLimits=LoadConfig(directory);Check(legacyLimits.maxModelTurns==8&&legacyLimits.maxToolCalls==16&&legacyLimits.systemPrompt==DefaultSystemPrompt(),"Older saved settings retain default run limits");
         auto azure=saved;azure.authHeader="api-key";azure.tokenLimitField="max_completion_tokens";azure.streamUsage=false;azure.modelsUrl="http://localhost:8080/custom/catalog?api-version=example";
+        azure.toolAccess={false,true,false};
         SaveConfig(directory,azure);auto azureRestored=LoadConfig(directory);
         Check(azureRestored.authHeader=="api-key"&&azureRestored.modelsUrl==azure.modelsUrl&&azureRestored.tokenLimitField=="max_completion_tokens"&&!azureRestored.streamUsage,"Provider auth and exact models URL persist");
+        Check(azureRestored.toolAccess==azure.toolAccess,"Tool access switches persist independently");
         SaveConfig(directory,saved);
         auto azureEndpoint=InferenceEndpoint("https://resource.openai.azure.com/openai/deployments/my-deployment/chat/completions?api-version=example");
         Check(azureEndpoint.path==L"/openai/deployments/my-deployment/chat/completions?api-version=example","Azure deployment path and API version remain intact");
