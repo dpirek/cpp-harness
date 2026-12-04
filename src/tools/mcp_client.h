@@ -4,7 +4,7 @@
 
 namespace chat {
 // Standard {"mcpServers":{"name":{"command":...,"args":[],"env":{}}}} configuration.
-// Remote entries use url and optional headers instead of command/args/env.
+// Remote entries use url and optional headers; env supplies header references.
 void ValidateMcpConfig(const nlohmann::json& config);
 nlohmann::json LoadMcpConfig(const std::filesystem::path& directory);
 void SaveMcpConfig(const std::filesystem::path& directory,const nlohmann::json& config);

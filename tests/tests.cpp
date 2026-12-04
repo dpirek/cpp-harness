@@ -284,6 +284,18 @@ int main(int argc,char** argv) {
             auto definitions=remoteClient.Definitions();Check(definitions.size()==1,"HTTP MCP initialization session and SSE tool discovery");
             auto name=Json::parse(definitions[0])["function"]["name"].get<std::string>();
             Check(remoteClient.Call(name,{{"text","remote result"}})["content"][0]["text"]=="remote result","HTTP MCP tool result routed through SSE");
+            auto remoteVariables=remote;
+            auto& withVars=remoteVariables["mcpServers"]["remote"];
+            withVars["headers"]["Authorization"]="Bearer ${env:PREFIX}-${env:Token}";
+            withVars["env"]={{"PREFIX","mcp"},{"TOKEN","token"}};
+            McpClient expanded(remoteVariables,mcpDirectory,mcpCancel);
+            Check(expanded.Definitions().size()==1,"HTTP MCP headers expand multiple per-server variables");
+            withVars["env"].erase("TOKEN");progress.clear();
+            McpClient missing(remoteVariables,mcpDirectory,mcpCancel,[&](const std::wstring& text){progress.push_back(text);});
+            Check(missing.Definitions().empty()&&!progress.empty()&&progress.back().find(L"unset environment variable")!=std::wstring::npos,"HTTP MCP reports a missing header variable");
+            withVars["env"]["TOKEN"]="token\r\nX-Injected: test";progress.clear();
+            McpClient multilineHeaderClient(remoteVariables,mcpDirectory,mcpCancel,[&](const std::wstring& text){progress.push_back(text);});
+            Check(multilineHeaderClient.Definitions().empty()&&!progress.empty()&&progress.back().find(L"line break")!=std::wstring::npos,"HTTP MCP blocks line breaks in expanded headers");
             auto multiple=remote;multiple["mcpServers"]["second"]=multiple["mcpServers"]["remote"];
             multiple["mcpServers"]["bad-key"]=multiple["mcpServers"]["remote"];multiple["mcpServers"]["bad-key"]["headers"]["Authorization"]="Bearer wrong";
             McpClient multipleClient(multiple,mcpDirectory,mcpCancel);

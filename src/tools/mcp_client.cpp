@@ -39,6 +39,34 @@ std::vector<wchar_t> Environment(const Json& overrides) {
     for(const auto& entry:entries){auto value=entry.first+L'='+entry.second;result.insert(result.end(),value.begin(),value.end());result.push_back(0);}
     result.push_back(0);if(result.size()==1)result.push_back(0);return result;
 }
+std::string ExpandMcpHeader(const std::string& header,const Json& variables) {
+    constexpr char marker[]="${env:";
+    std::string result;
+    size_t position=0;
+    for(auto start=header.find(marker);start!=header.npos;start=header.find(marker,position)) {
+        result.append(header,position,start-position);
+        auto nameStart=start+sizeof(marker)-1;
+        auto end=header.find('}',nameStart);
+        Require(end!=header.npos&&end>nameStart,"Invalid MCP HTTP environment reference. Use ${env:NAME}.");
+        auto name=header.substr(nameStart,end-nameStart);
+        auto variable=variables.find(name);
+        if(variable==variables.end()) {
+            auto wideName=Wide(name);
+            for(auto item=variables.begin();item!=variables.end();++item) {
+                if(_wcsicmp(Wide(item.key()).c_str(),wideName.c_str())==0){variable=item;break;}
+            }
+        }
+        Require(variable!=variables.end(),"An MCP HTTP header references an unset environment variable. Set it for this server in Settings > MCP.");
+        const auto& value=variable->get_ref<const std::string&>();
+        Require(!value.empty()&&value.find_first_of("\r\n")==value.npos,"An MCP HTTP header variable is empty or contains a line break.");
+        result+=value;
+        Require(result.size()<=64*1024,"Expanded MCP HTTP header exceeds 64 KB.");
+        position=end+1;
+    }
+    result.append(header,position,header.npos);
+    Require(position==0||result.size()<=64*1024,"Expanded MCP HTTP header exceeds 64 KB.");
+    return result;
+}
 std::string Alias(const std::string& server,const std::string& tool) {
     // Stable names survive server ordering changes and fit provider function limits.
     uint64_t hash=14695981039346656037ULL;
@@ -50,6 +78,7 @@ std::string Alias(const std::string& server,const std::string& tool) {
 }
 class Session {
     Json config_;
+    std::vector<std::pair<std::string,std::string>> httpHeaders_;
     const Cancellation& cancel_;
     Handle read_,write_,job_,process_;
     std::string pending_,session_,version_;
@@ -114,6 +143,11 @@ class Session {
 public:
     Session(Json config,const std::filesystem::path& directory,const Cancellation& cancel):config_(std::move(config)),cancel_(cancel) {
         if(config_.contains("command"))Start(directory);
+        else {
+            auto headers=config_.value("headers",Json::object());
+            auto variables=config_.value("env",Json::object());
+            for(const auto& header:headers.items())httpHeaders_.emplace_back(header.key(),ExpandMcpHeader(header.value().get<std::string>(),variables));
+        }
     }
     ~Session(){write_.Close();if(process_.value)WaitForSingleObject(process_.value,100);job_.Close();}
     void Notify(const std::string& method) {
@@ -121,10 +155,7 @@ public:
         if(config_.contains("url"))Http(message);else Send(message,GetTickCount64()+30000);
     }
     std::string Http(const Json& message) {
-        std::vector<std::pair<std::string,std::string>> headers;
-        auto configuredHeaders=config_.value("headers",Json::object());
-        for(const auto& item:configuredHeaders.items())headers.emplace_back(item.key(),item.value().get<std::string>());
-        return McpHttpPost(config_["url"].get<std::string>(),headers,session_,version_,message.dump(),cancel_);
+        return McpHttpPost(config_["url"].get<std::string>(),httpHeaders_,session_,version_,message.dump(),cancel_);
     }
     Json Request(const std::string& method,const Json& params=Json::object()) {
         Require(!failed_,"MCP connection is no longer available.");
@@ -168,17 +199,17 @@ void ValidateMcpConfig(const Json& config) {
         const auto& server=item.value();Require(server.is_object(),"Each MCP server must be an object.");
         if(server.contains("enabled"))Require(server["enabled"].is_boolean(),"enabled must be true or false.");
         Require(server.contains("command")!=server.contains("url"),"Each MCP server needs either command or url.");
-        for(const auto& field:server.items())Require(field.key()=="enabled"||field.key()=="command"||field.key()=="args"||field.key()=="env"||field.key()=="cwd"||field.key()=="url"||field.key()=="headers","Unknown MCP server field. Use command/args/env/cwd or url/headers, plus enabled.");
+        for(const auto& field:server.items())Require(field.key()=="enabled"||field.key()=="command"||field.key()=="args"||field.key()=="env"||field.key()=="cwd"||field.key()=="url"||field.key()=="headers","Unknown MCP server field. Use command/args/cwd or url/headers, plus env and enabled.");
+        auto env=server.value("env",Json::object());Require(env.is_object(),"env must be an object of string values.");
+        for(const auto& entry:env.items())Require(!entry.key().empty()&&entry.key().find('=')==entry.key().npos&&Clean(entry.key())&&entry.value().is_string()&&Clean(entry.value()),"Invalid MCP environment variable.");
         if(server.contains("command")) {
             Require(!server.contains("headers"),"headers are only supported for remote MCP servers.");
             Require(server["command"].is_string()&&!server["command"].get<std::string>().empty()&&Clean(server["command"]),"command must be a nonempty string.");
             if(server.contains("cwd"))Require(server["cwd"].is_string()&&Clean(server["cwd"]),"cwd must be a string.");
             auto args=server.value("args",Json::array());Require(args.is_array()&&args.size()<=128,"args must be an array of at most 128 strings.");
             for(const auto& arg:args)Require(arg.is_string()&&Clean(arg),"Each command argument must be a string without NUL characters.");
-            auto env=server.value("env",Json::object());Require(env.is_object(),"env must be an object of string values.");
-            for(const auto& entry:env.items())Require(!entry.key().empty()&&entry.key().find('=')==entry.key().npos&&Clean(entry.key())&&entry.value().is_string()&&Clean(entry.value()),"Invalid MCP environment variable.");
         } else {
-            Require(!server.contains("args")&&!server.contains("env")&&!server.contains("cwd"),"Remote MCP servers use url and headers, not command arguments or environment variables.");
+            Require(!server.contains("args")&&!server.contains("cwd"),"Remote MCP servers do not accept command arguments or working directories.");
             Require(server["url"].is_string()&&Clean(server["url"]),"url must be a string without NUL characters.");ProviderEndpoint(server["url"].get<std::string>());
             auto headers=server.value("headers",Json::object());Require(headers.is_object(),"headers must be an object of string values.");
             for(const auto& header:headers.items()) {

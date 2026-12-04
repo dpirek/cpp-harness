@@ -434,7 +434,6 @@ nlohmann::json McpDraft(HWND page) {
     chat::ValidateMcpConfig(config);
     auto state=reinterpret_cast<McpEditorState*>(GetWindowLongPtrW(page,DWLP_USER));
     for(auto& server:config["mcpServers"].items()) {
-        if(!server.value().contains("command"))continue;
         auto saved=state->environment.find(server.key());
         if(saved==state->environment.end())continue;
         auto env=saved->second;
@@ -459,12 +458,17 @@ void ShowMcpDraft(HWND page,McpEditorState& state,nlohmann::json config) {
 }
 void ShowMcpEnvNames(HWND page,const McpEditorState& state) {
     auto found=state.environment.find(chat::Utf8(ControlText(page,McpEnvServer)));
-    std::wstring names;
+    auto combo=GetDlgItem(page,McpEnvName);
+    auto previous=ControlText(page,McpEnvName);
+    SendMessageW(combo,CB_RESETCONTENT,0,0);
     if(found!=state.environment.end())for(const auto& variable:found->second.items()) {
-        if(!names.empty())names+=L", ";
-        names+=chat::Wide(variable.key());
+        auto name=chat::Wide(variable.key());
+        SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));
     }
-    SetDlgItemTextW(page,McpEnvNames,names.empty()?L"Values are encrypted on save.":(L"Set for this server: "+names).c_str());
+    SetWindowTextW(combo,previous.c_str());
+    auto count=found==state.environment.end()?0:found->second.size();
+    auto status=std::to_wstring(count)+(count==1?L" variable set. ":L" variables set. ")+L"Type a new name or select one from the list.";
+    SetDlgItemTextW(page,McpEnvNames,status.c_str());
 }
 void RefreshMcpEnvServers(HWND page,const McpEditorState& state,const nlohmann::json& json) {
     auto combo=GetDlgItem(page,McpEnvServer);
@@ -473,7 +477,7 @@ void RefreshMcpEnvServers(HWND page,const McpEditorState& state,const nlohmann::
     WPARAM selected=0;
     if(json.is_object()&&json.contains("mcpServers")&&json["mcpServers"].is_object()) {
         for(const auto& server:json["mcpServers"].items()) {
-            if(!server.value().is_object()||!server.value().contains("command"))continue;
+            if(!server.value().is_object()||server.value().contains("command")==server.value().contains("url"))continue;
             auto name=chat::Wide(server.key());
             auto index=SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));
             if(index>=0&&name==previous)selected=static_cast<WPARAM>(index);
@@ -486,21 +490,24 @@ void EditMcpEnvironment(HWND page,McpEditorState& state,bool remove) {
     const auto server=chat::Utf8(ControlText(page,McpEnvServer));
     const auto name=ControlText(page,McpEnvName);
     const auto value=ControlText(page,McpEnvValue);
-    if(server.empty())throw std::runtime_error("Choose a local MCP server. Local servers have a command in the JSON editor.");
+    if(server.empty())throw std::runtime_error("Choose a server with a command or URL in the MCP JSON editor.");
     if(name.empty()||name.find_first_of(L"=\r\n")!=name.npos)throw std::runtime_error("Enter a valid environment variable name.");
     if(!remove&&value.empty())throw std::runtime_error("Enter the environment variable value.");
     auto config=McpDraft(page);
     auto& definition=config["mcpServers"].at(server);
     auto env=definition.value("env",nlohmann::json::object());
+    bool replaced=false;
     for(auto entry=env.begin();entry!=env.end();) {
-        if(_wcsicmp(chat::Wide(entry.key()).c_str(),name.c_str())==0)entry=env.erase(entry);
+        if(_wcsicmp(chat::Wide(entry.key()).c_str(),name.c_str())==0){entry=env.erase(entry);replaced=true;}
         else ++entry;
     }
+    if(remove&&!replaced)throw std::runtime_error("Choose an existing variable to remove.");
     if(!remove)env[chat::Utf8(name)]=chat::Utf8(value);
     definition["env"]=std::move(env);
     chat::ValidateMcpConfig(config);
     ShowMcpDraft(page,state,std::move(config));
     state.environmentChanged=true;
+    SetDlgItemTextW(page,McpEnvName,L"");
     SetDlgItemTextW(page,McpEnvValue,L"");
     SetDlgItemTextW(page,202,remove?L"Variable removed from the draft. Click Save to keep the change.":L"Variable set for this server. Test connections or click Save to keep it.");
 }
@@ -513,7 +520,7 @@ INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) 
             auto child=CreateWindowExW((style&WS_BORDER)?WS_EX_CLIENTEDGE:0,type,text,WS_CHILD|WS_VISIBLE|style,scale(x),scale(y),scale(w),scale(h),window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
             SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(id==201?codeFont:bodyFont),TRUE);return child;
         };
-        control(L"STATIC",L"Configure local commands or remote MCP URLs as JSON.\nSet local-server secrets under Environment variables.",0,0,24,12,592,48);
+        control(L"STATIC",L"Configure MCP servers as JSON. Set secrets below.\nFor HTTP headers, use references such as Bearer ${env:TOKEN}.",0,0,24,12,592,48);
         auto editor=control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|WS_VSCROLL|WS_HSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_WANTRETURN,201,24,64,592,164);
         SendMessageW(editor,EM_SETLIMITTEXT,256*1024,0);
         control(L"EDIT",L"Use Test connections to discover available tools.",WS_BORDER|ES_MULTILINE|ES_READONLY|WS_VSCROLL,202,24,236,592,56);
@@ -521,11 +528,12 @@ INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) 
         control(L"BUTTON",L"Example",WS_TABSTOP,204,192,300,100,32);
         control(L"BUTTON",L"Disable",WS_TABSTOP,205,300,300,84,32);
         control(L"STATIC",L"Environment variables",0,0,24,348,592,24);
-        control(L"STATIC",L"Local server",0,0,24,376,136,22);
+        control(L"STATIC",L"Server",0,0,24,376,136,22);
         control(L"STATIC",L"Variable name",0,0,170,376,156,22);
         control(L"STATIC",L"Secret value",0,0,336,376,126,22);
         control(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,McpEnvServer,24,400,136,160);
-        control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,McpEnvName,170,400,156,32);
+        auto names=control(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWN|CBS_AUTOHSCROLL|WS_VSCROLL,McpEnvName,170,400,156,200);
+        SendMessageW(names,CB_SETDROPPEDWIDTH,scale(250),0);
         auto secret=control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL|ES_PASSWORD,McpEnvValue,336,400,126,32);
         SendMessageW(secret,EM_SETPASSWORDCHAR,0x25cf,0);
         control(L"BUTTON",L"Set",WS_TABSTOP,McpEnvSet,472,400,58,32);
@@ -549,8 +557,13 @@ INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) 
             return TRUE;
         }
         if(id==McpEnvServer&&HIWORD(wParam)==CBN_SELCHANGE) {
+            SetDlgItemTextW(window,McpEnvName,L"");
             SetDlgItemTextW(window,McpEnvValue,L"");
             ShowMcpEnvNames(window,*state);
+            return TRUE;
+        }
+        if(id==McpEnvName&&HIWORD(wParam)==CBN_SELCHANGE) {
+            SetDlgItemTextW(window,McpEnvValue,L"");
             return TRUE;
         }
         if(id==McpEnvSet||id==McpEnvRemove) {
@@ -1137,13 +1150,18 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
             if(!child)return child;
             SetWindowSubclass(child,SettingsPageProc,1,0);
             MoveWindow(child,0,scale(Header+72),client.right,scale(524),TRUE);
-            struct PageLayout { HWND page; LONG width,contentLeft; } pageLayout{child,client.right,std::max(0L,(client.right-scale(640))/2)};
-            // Keep controls at their designed DIP size, using the app's shared typography.
+            struct PageLayout { HWND page; LONG width; int gutter,designWidth; } pageLayout{child,client.right,gutter,scale(640)-2*gutter};
             EnumChildWindows(child,[](HWND control,LPARAM context)->BOOL {
                 const auto& placement=*reinterpret_cast<const PageLayout*>(context);
                 auto page=placement.page;if(GetParent(control)!=page)return TRUE;
                 RECT rect{};GetWindowRect(control,&rect);
                 wchar_t type[32]{};GetClassNameW(control,type,32);
+                bool combo=lstrcmpiW(type,L"COMBOBOX")==0;
+                int height=rect.bottom-rect.top;
+                if(combo) {
+                    RECT dropped{};
+                    if(SendMessageW(control,CB_GETDROPPEDCONTROLRECT,0,reinterpret_cast<LPARAM>(&dropped)))height=dropped.bottom-dropped.top;
+                }
                 if(lstrcmpiW(type,L"BUTTON")==0&&(GetWindowLongPtrW(control,GWL_STYLE)&BS_TYPEMASK)!=BS_AUTOCHECKBOX) {
                     auto style=GetWindowLongPtrW(control,GWL_STYLE);
                     SetWindowLongPtrW(control,GWL_STYLE,(style&~BS_TYPEMASK)|BS_OWNERDRAW);
@@ -1163,7 +1181,7 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                         SendMessageW(control,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(padding,padding));
                     }
                 }
-                if(lstrcmpiW(type,L"COMBOBOX")==0) {
+                if(combo) {
                     SetWindowTheme(control,L"DarkMode_CFD",nullptr);
                     SetWindowSubclass(control,SettingsComboProc,2,0);
                     COMBOBOXINFO info{sizeof(info)};
@@ -1187,8 +1205,11 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                     int saveLeft=placement.width-scale(24)-scale(100);
                     int left=id==IDOK?saveLeft:saveLeft-scale(16)-scale(96);
                     MoveWindow(control,left,scale(464),scale(id==IDOK?100:96),scale(36),TRUE);
-                }else if(placement.contentLeft>0) {
-                    SetWindowPos(control,nullptr,rect.left+placement.contentLeft,rect.top,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE);
+                }else {
+                    int contentWidth=std::max(1L,placement.width-2*placement.gutter);
+                    auto scaleX=[&](LONG x){return placement.gutter+MulDiv(x-placement.gutter,contentWidth,placement.designWidth);};
+                    int left=scaleX(rect.left),right=scaleX(rect.right);
+                    MoveWindow(control,left,rect.top,std::max(1,right-left),height,TRUE);
                 }
                 return TRUE;
             },reinterpret_cast<LPARAM>(&pageLayout));
