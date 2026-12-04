@@ -15,10 +15,13 @@
 #include <future>
 #include <map>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 #include "ui/markdown.h"
 #include "ui/chat_images.h"
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"comctl32.lib")
+#pragma comment(lib,"ole32.lib")
 #include "app/chat_worker.h"
 #include "ui/code_format.h"
 #include "common/text_encoding.h"
@@ -28,11 +31,14 @@
 #include "config/window_state.h"
 
 namespace {
+constexpr UINT_PTR WindowPlacementTimer=12;
+constexpr UINT_PTR WatchTimer=13;
+constexpr int WatchStopHotkey=1;
 constexpr COLORREF Background=RGB(24,24,24), Panel=RGB(31,31,31), Surface=RGB(36,36,36);
 constexpr COLORREF ModalHeader=RGB(44,44,44), ModalBody=RGB(40,40,40);
 constexpr COLORREF Ink=RGB(240,240,240), Muted=RGB(148,148,148), Border=RGB(48,48,48);
 constexpr int Header=48, Space=24, MaxPromptLines=6;
-HWND conversationScroll,historyList,workspaceButton,historyButton;
+HWND conversationScroll,historyList,workspaceButton,historyButton,watchButton;
 HWND app,input,newButton,settingsButton,sidebarToggle,sendButton,clearAttachmentsButton,navTooltips,minButton,maxButton,closeButton;
 HFONT bodyFont,labelFont,smallFont,codeFont,navIconFont,captionIconFont;
 HANDLE iconFontResource=nullptr;
@@ -49,6 +55,9 @@ HBRUSH surfaceBrush,composerBackdropBrush;
 WNDPROC oldInputProc,oldButtonProc;
 UINT dpi=96;
 bool busy=false;
+bool watchEnabled=false;
+UINT watchIntervalMs=15000;
+std::wstring watchGoal;
 bool sidebarExpanded=true,sidebarWide=true;
 std::optional<size_t> streamingMessage;
 std::optional<size_t> currentPrompt;
@@ -73,6 +82,7 @@ std::string pressedDeleteChat;
 bool historyWritable=true,restoringChat=false;
 std::wstring historyError;
 void StopAgent();
+void StopWatch(bool log=true);
 int ShowModalMessage(HWND,const wchar_t*,const wchar_t*,UINT);
 struct LayoutRects { RECT client{},sidebar{},column{},conversation{},composer{}; } layout;
 int Px(int value) { return MulDiv(value,static_cast<int>(dpi),96); }
@@ -206,9 +216,10 @@ void Layout(bool promptOnly=false) {
     // A 40 DIP icon button has 16 DIP clearance around its hover rectangle.
     int iconLeft=sidebarWide?sideWidth-Px(56):(sideWidth-Px(40))/2;
     MoveWindow(historyButton,0,Px(Header+72+56),Px(72),Px(56),TRUE);ShowWindow(historyButton,sidebarWide?SW_HIDE:SW_SHOW);
-    MoveWindow(historyList,Px(12),Px(Header+72+56+60),std::max(1,sideWidth-Px(24)),std::max(1,height-Px(Header+72+56+60+120)),TRUE);
+    MoveWindow(historyList,Px(12),Px(Header+72+56+60),std::max(1,sideWidth-Px(24)),std::max(1,height-Px(Header+72+56+60+176)),TRUE);
     ShowWindow(historyList,sidebarWide?SW_SHOW:SW_HIDE);
     MoveWindow(workspaceButton,0,sidebarWide?height-Px(120):Px(Header+72+56*2),sideWidth,Px(56),TRUE);
+    MoveWindow(watchButton,0,sidebarWide?height-Px(176):Px(Header+72+56*3),sideWidth,Px(56),TRUE);
     ShowWindow(workspaceButton,SW_SHOW);
     MoveWindow(newButton,0,Px(Header+72),sideWidth,Px(56),TRUE);
     MoveWindow(settingsButton,sidebarWide?iconLeft:0,height-Px(56),sidebarWide?Px(40):sideWidth,sidebarWide?Px(40):Px(56),TRUE);
@@ -251,6 +262,46 @@ void RefreshChats() {
     }
     InvalidateRect(historyList,nullptr,TRUE);
 }
+chat::SavedChat* ActiveChat() {
+    auto item=std::find_if(savedHistory.chats.begin(),savedHistory.chats.end(),[](const auto& chat){return chat.id==savedHistory.activeId;});
+    return item==savedHistory.chats.end()?nullptr:&*item;
+}
+void ChooseWorkspace(HWND owner) {
+    StopWatch();
+    try {
+        if(!historyWritable)throw std::runtime_error("Chat history is unavailable, so a workspace choice cannot be saved.");
+        auto item=ActiveChat();
+        if(!item)throw std::runtime_error("No active chat.");
+        auto id=item->id;
+        auto current=item->workspace.empty()?chat::ChatWorkspace(configDirectory,id):item->workspace;
+        auto check=[](HRESULT result){if(FAILED(result))throw std::runtime_error("Could not select a workspace folder.");};
+        check(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE));
+        struct ComScope { ~ComScope(){CoUninitialize();} } com;
+        Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+        check(CoCreateInstance(__uuidof(FileOpenDialog),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)));
+        FILEOPENDIALOGOPTIONS options{};
+        check(dialog->GetOptions(&options));
+        check(dialog->SetOptions(options|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR));
+        check(dialog->SetTitle(L"Choose chat workspace"));
+        check(dialog->SetOkButtonLabel(L"Select Folder"));
+        Microsoft::WRL::ComPtr<IShellItem> folder;
+        if(SUCCEEDED(SHCreateItemFromParsingName(current.c_str(),nullptr,IID_PPV_ARGS(&folder))))dialog->SetFolder(folder.Get());
+        auto result=dialog->Show(owner);
+        if(result==HRESULT_FROM_WIN32(ERROR_CANCELLED))return;
+        check(result);
+        check(dialog->GetResult(folder.ReleaseAndGetAddressOf()));
+        PWSTR selected=nullptr;
+        check(folder->GetDisplayName(SIGDN_FILESYSPATH,&selected));
+        std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> path(selected,CoTaskMemFree);
+        item=ActiveChat();
+        if(!item||item->id!=id)return;
+        auto previous=item->workspace;
+        item->workspace=path.get();
+        try {chat::SaveChatHistory(configDirectory,savedHistory);}
+        catch(...) {item->workspace=std::move(previous);throw;}
+        InvalidateRect(owner,nullptr,FALSE);
+    }catch(const std::exception& error){ShowModalMessage(owner,chat::Wide(error.what()).c_str(),L"Workspace",MB_OK|MB_ICONERROR);}
+}
 void PersistChat() {
     try {
         if(savedHistory.activeId.empty()) {
@@ -270,6 +321,7 @@ void OpenChat(size_t index) {
     if(index>=savedHistory.chats.size())return;
     auto id=savedHistory.chats[index].id;
     if(id==savedHistory.activeId)return;
+    StopWatch();
     if(busy)StopAgent();else PersistChat();
     ++generation;streamingMessage.reset();currentPrompt.reset();pendingAttachments.clear();
     for(const auto& item:savedHistory.chats)if(item.id==id) {
@@ -289,6 +341,7 @@ void DeleteChat(size_t index) {
     if(index>=savedHistory.chats.size())return;
     if(!historyWritable){ShowModalMessage(app,L"History could not be loaded. Repair chat-history.json and restart before deleting saved chats.",L"Chat history",MB_OK|MB_ICONERROR);return;}
     auto id=savedHistory.chats[index].id;bool active=id==savedHistory.activeId;
+    if(active)StopWatch();
     if(active&&busy)StopAgent();else PersistChat();
     try {
         auto updated=savedHistory;
@@ -337,13 +390,14 @@ LRESULT CALLBACK HistoryListProc(HWND window,UINT message,WPARAM wParam,LPARAM l
     return result;
 }
 void Reset() {
+    StopWatch();
     if(busy)StopAgent();else PersistChat();
     worker->Cancel();++generation;busy=false;streamingMessage.reset();currentPrompt.reset();messages.clear();apiHistory.clear();textAnchor=textEnd={};scroll=0;
     pendingAttachments.clear();
     SetWindowTextW(sendButton,L"Send message");InvalidateRect(sendButton,nullptr,TRUE);
     restoringChat=true;SetWindowTextW(input,L"");restoringChat=false;savedHistory.activeId.clear();PersistChat();InvalidateRect(app,nullptr,TRUE);SetFocus(input);
 }
-void InitModalChrome(HWND window,const wchar_t* title,int contentWidth,int contentHeight);
+void InitModalChrome(HWND window,const wchar_t* title,int contentWidth,int contentHeight,bool centerOnMonitor=false);
 int ShowModalMessage(HWND owner,const wchar_t* text,const wchar_t* title,UINT type);
 LRESULT CALLBACK ButtonProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam);
 std::wstring ControlText(HWND window,int id) {
@@ -832,22 +886,56 @@ LRESULT CALLBACK SettingsPageProc(HWND window,UINT message,WPARAM wParam,LPARAM 
     if(message==WM_NCDESTROY)RemoveWindowSubclass(window,SettingsPageProc,1);
     return DefSubclassProc(window,message,wParam,lParam);
 }
+constexpr int WatchSettingsTab=120;
+constexpr int WatchIntervalField=601;
+const wchar_t* SettingsTabLabel(int id) {
+    switch(id) {
+    case 105:return L"Provider";
+    case 106:return L"MCP";
+    case 107:return L"Computer Control";
+    case 110:return L"System Prompt";
+    default:return L"Watch Mode";
+    }
+}
+INT_PTR CALLBACK WatchSettingsProc(HWND window,UINT message,WPARAM,LPARAM) {
+    if(message!=WM_INITDIALOG)return FALSE;
+    auto scale=[&](int value){return MulDiv(value,GetDpiForWindow(window),96);};
+    auto control=[&](const wchar_t* type,const wchar_t* text,DWORD style,int id,int y,int width,int height){
+        auto child=CreateWindowW(type,text,WS_CHILD|WS_VISIBLE|style,scale(24),scale(y),scale(width),scale(height),window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
+        SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(bodyFont),TRUE);
+        return child;
+    };
+    chat::Config config;
+    try {config=chat::LoadConfig(configDirectory);}catch(...){}
+    control(L"STATIC",L"Screenshot interval (seconds)",0,0,24,592,24);
+    auto interval=control(L"EDIT",std::to_wstring(config.watchIntervalSeconds).c_str(),WS_TABSTOP|ES_NUMBER|ES_AUTOHSCROLL,WatchIntervalField,56,100,32);
+    SendMessageW(interval,EM_SETLIMITTEXT,4,0);
+    control(L"STATIC",L"Watch mode sends screenshots of your desktop to the configured model. Enable it in the sidebar, send a task, then switch to the app you want it to watch. Press Ctrl+Alt+F8 to stop.",0,0,108,592,96);
+    control(L"BUTTON",L"Save",WS_TABSTOP,IDOK,420,100,36);
+    control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,464,96,36);
+    return TRUE;
+}
 struct SettingsTabsState {
-    HWND provider=nullptr,mcp=nullptr,computer=nullptr,prompt=nullptr;
+    HWND provider=nullptr,mcp=nullptr,computer=nullptr,prompt=nullptr,watch=nullptr;
     int selected=105;
     std::wstring url,key,model,mcpText,modelTurns,toolCalls,systemPrompt,authHeader,modelsUrl,tokenLimitField;
     bool streamUsage=true;
+    std::wstring watchInterval;
 };
 INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
     auto state=reinterpret_cast<SettingsTabsState*>(GetWindowLongPtrW(window,DWLP_USER));
     if(message==WM_INITDIALOG) {
-        // Match the 24 DIP side gutters above the tabs and below the footer.
-        InitModalChrome(window,L"Settings",640,596);
+        InitModalChrome(window,L"Settings",864,596,true);
         state=new SettingsTabsState;SetWindowLongPtrW(window,DWLP_USER,reinterpret_cast<LONG_PTR>(state));
         auto scale=[&](int n){return MulDiv(n,GetDpiForWindow(window),96);};
-        for(int id:{105,106,107,110}) {
-            auto button=CreateWindowW(L"BUTTON",id==105?L"Provider":id==106?L"MCP":id==107?L"Computer Control":L"System Prompt",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,scale(24+(id==110?3:id-105)*148),scale(Header+24),scale(148),scale(40),window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
+        RECT client{};GetClientRect(window,&client);
+        const int tabs[]={105,106,107,110,WatchSettingsTab};
+        int gutter=scale(24),gap=scale(8);
+        int tabWidth=(client.right-2*gutter-4*gap)/5,tabLeft=gutter;
+        for(int id:tabs) {
+            auto button=CreateWindowW(L"BUTTON",SettingsTabLabel(id),WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,tabLeft,scale(Header+24),tabWidth,scale(40),window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
             SetWindowLongPtrW(button,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(ButtonProc));
+            tabLeft+=tabWidth+gap;
         }
         auto page=[&](DLGPROC proc) {
             struct DialogTemplate {DLGTEMPLATE dialog;WORD menu,windowClass,title;} dialog{};
@@ -893,23 +981,27 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 }
                 return TRUE;
             },reinterpret_cast<LPARAM>(child));
-            MoveWindow(child,0,scale(Header+72),scale(640),scale(524),TRUE);return child;
+            int pageWidth=scale(640);
+            MoveWindow(child,std::max(0L,(client.right-pageWidth)/2),scale(Header+72),pageWidth,scale(524),TRUE);return child;
         };
         state->provider=page(ProviderSettingsProc);state->mcp=page(McpSettingsProc);state->computer=page(ComputerSettingsProc);state->prompt=page(SystemPromptSettingsProc);
-        if(!state->provider||!state->mcp||!state->computer||!state->prompt){EndDialog(window,IDCANCEL);return TRUE;}
+        state->watch=page(WatchSettingsProc);
+        if(!state->provider||!state->mcp||!state->computer||!state->prompt||!state->watch){EndDialog(window,IDCANCEL);return TRUE;}
         state->url=ControlText(state->provider,101);state->key=ControlText(state->provider,102);state->model=ControlText(state->provider,103);state->mcpText=ControlText(state->mcp,201);
         state->tokenLimitField=ControlText(state->provider,113);state->streamUsage=IsDlgButtonChecked(state->provider,114)==BST_CHECKED;
         state->authHeader=ControlText(state->provider,111);state->modelsUrl=ControlText(state->provider,112);
         state->systemPrompt=ControlText(state->prompt,501);
         state->modelTurns=ControlText(state->provider,108);state->toolCalls=ControlText(state->provider,109);
+        state->watchInterval=ControlText(state->watch,WatchIntervalField);
         ShowWindow(state->provider,SW_SHOW);ShowWindow(state->mcp,SW_HIDE);SetFocus(GetDlgItem(state->provider,101));return FALSE;
     }
     if(message==WM_COMMAND&&state) {
         int id=LOWORD(wParam);
-        if(id==105||id==106||id==107||id==110) {
+        if(id==105||id==106||id==107||id==110||id==WatchSettingsTab) {
             state->selected=id;ShowWindow(state->provider,id==105?SW_SHOW:SW_HIDE);ShowWindow(state->mcp,id==106?SW_SHOW:SW_HIDE);ShowWindow(state->computer,id==107?SW_SHOW:SW_HIDE);ShowWindow(state->prompt,id==110?SW_SHOW:SW_HIDE);
-            InvalidateRect(GetDlgItem(window,105),nullptr,TRUE);InvalidateRect(GetDlgItem(window,106),nullptr,TRUE);InvalidateRect(GetDlgItem(window,107),nullptr,TRUE);InvalidateRect(GetDlgItem(window,110),nullptr,TRUE);
-            SetFocus(GetDlgItem(id==105?state->provider:id==106?state->mcp:id==107?state->computer:state->prompt,id==105?101:id==106?201:id==107?401:501));return TRUE;
+            ShowWindow(state->watch,id==WatchSettingsTab?SW_SHOW:SW_HIDE);
+            for(int tab:{105,106,107,110,WatchSettingsTab})InvalidateRect(GetDlgItem(window,tab),nullptr,TRUE);
+            SetFocus(GetDlgItem(id==105?state->provider:id==106?state->mcp:id==107?state->computer:id==110?state->prompt:state->watch,id==105?101:id==106?201:id==107?401:id==110?501:WatchIntervalField));return TRUE;
         }
         if(id==IDCANCEL){EndDialog(window,IDCANCEL);return TRUE;}
         if(id==IDOK) {
@@ -922,10 +1014,12 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 };
                 int turns=limit(modelTurns,100,"Maximum model turns must be between 1 and 100.");
                 int calls=limit(toolCalls,1000,"Maximum tool calls must be between 1 and 1000.");
+                auto watchInterval=ControlText(state->watch,WatchIntervalField);
+                int watchSeconds=limit(watchInterval,3600,"Watch interval must be between 1 and 3600 seconds.");
                 auto systemPrompt=ControlText(state->prompt,501);
                 auto authHeader=ControlText(state->provider,111),modelsUrl=ControlText(state->provider,112);
                 auto tokenLimitField=ControlText(state->provider,113);bool streamUsage=IsDlgButtonChecked(state->provider,114)==BST_CHECKED;
-                bool providerChanged=tokenLimitField!=state->tokenLimitField||streamUsage!=state->streamUsage||authHeader!=state->authHeader||modelsUrl!=state->modelsUrl||url!=state->url||key!=state->key||model!=state->model||modelTurns!=state->modelTurns||toolCalls!=state->toolCalls||systemPrompt!=state->systemPrompt;
+                bool providerChanged=tokenLimitField!=state->tokenLimitField||streamUsage!=state->streamUsage||authHeader!=state->authHeader||modelsUrl!=state->modelsUrl||url!=state->url||key!=state->key||model!=state->model||modelTurns!=state->modelTurns||toolCalls!=state->toolCalls||systemPrompt!=state->systemPrompt||watchInterval!=state->watchInterval;
                 auto mcp=nlohmann::json::parse(chat::Utf8(mcpText),nullptr,false);
                 if(mcp.is_discarded())throw std::runtime_error("Invalid MCP JSON. Check quotes, commas, and braces.");
                 chat::ValidateMcpConfig(mcp);
@@ -933,6 +1027,7 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 config.tokenLimitField=chat::Utf8(tokenLimitField);config.streamUsage=streamUsage;
                 config.authHeader=chat::Utf8(authHeader);config.modelsUrl=chat::Utf8(modelsUrl);
                 config.maxModelTurns=turns;config.maxToolCalls=calls;config.systemPrompt=chat::Utf8(systemPrompt);
+                config.watchIntervalSeconds=watchSeconds;
                 if(providerChanged||state->selected==105)chat::ValidateConfig(config);
                 if(providerChanged||state->selected==105)chat::SaveConfig(configDirectory,config);
                 if(mcpText!=state->mcpText||state->selected==106)chat::SaveMcpConfig(configDirectory,mcp);
@@ -941,12 +1036,12 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
             return TRUE;
         }
     }
-    if(message==WM_DRAWITEM&&state&&(wParam==105||wParam==106||wParam==107||wParam==110)) {
+    if(message==WM_DRAWITEM&&state&&(wParam==105||wParam==106||wParam==107||wParam==110||wParam==WatchSettingsTab)) {
         auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lParam);bool selected=state->selected==static_cast<int>(item.CtlID);
         POINT point{};GetCursorPos(&point);ScreenToClient(item.hwndItem,&point);
         Fill(item.hDC,item.rcItem,ModalBody);
         if(selected||PtInRect(&item.rcItem,point))Round(item.hDC,item.rcItem,selected?Surface:Panel,Px(6));
-        Text(item.hDC,item.CtlID==105?L"Provider":item.CtlID==106?L"MCP":item.CtlID==107?L"Computer Control":L"System Prompt",item.rcItem,labelFont,selected?Ink:Muted,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
+        Text(item.hDC,SettingsTabLabel(item.CtlID),item.rcItem,labelFont,selected?Ink:Muted,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
         if(item.itemState&ODS_FOCUS){auto focus=item.rcItem;InflateRect(&focus,-3,-3);DrawFocusRect(item.hDC,&focus);}
         return TRUE;
     }
@@ -955,8 +1050,8 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
     return FALSE;
 }
 void OpenSettings() {
+    StopWatch();
     struct DialogTemplate {DLGTEMPLATE dialog;WORD menu,windowClass,title;} dialog{};
-    // InitModalChrome centers the final sized dialog over its owner.
     dialog.dialog.style=WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME;
     dialog.dialog.cx=326;dialog.dialog.cy=238;
     if(DialogBoxIndirectParamW(GetModuleHandleW(nullptr),&dialog.dialog,app,SettingsTabsProc,0)==-1)
@@ -967,14 +1062,34 @@ void Send() {
     int length=GetWindowTextLengthW(input);std::wstring value(length+1,L'\0');
     GetWindowTextW(input,value.data(),length+1);value.resize(length);
     auto first=value.find_first_not_of(L" \t\r\n");if(first==value.npos&&pendingAttachments.empty())return;
+    if(watchEnabled&&first==value.npos)return;
+    auto item=ActiveChat();
+    auto workspace=item?item->workspace:std::filesystem::path{};
+    std::error_code workspaceError;
+    if(!watchEnabled&&!workspace.empty()&&!std::filesystem::is_directory(workspace,workspaceError)) {
+        ShowModalMessage(app,L"The selected workspace is unavailable. Choose another folder with Open workspace.",L"Workspace",MB_OK|MB_ICONERROR);
+        return;
+    }
     value=first==value.npos?L"":value.substr(first,value.find_last_not_of(L" \t\r\n")-first+1);
+    if(watchEnabled&&currentPrompt)messages[*currentPrompt].activity=L"Replaced by a new Watch task";
     chat::Message request{L"user",value};request.attachments=std::move(pendingAttachments);pendingAttachments.clear();
     auto display=value;
     if(!request.attachments.empty())display+=(display.empty()?L"":L"\n\n")+std::wstring(L"Attached: ")+chat::AttachmentNames(request.attachments);
     currentPrompt=messages.size();messages.push_back({L"user",display});messages.back().activity=L"LLM call \u00b7 Preparing request";
-    apiHistory.push_back(std::move(request));SetWindowTextW(input,L"");busy=true;streamingMessage.reset();scroll=1000000;
+    apiHistory.push_back(std::move(request));SetWindowTextW(input,L"");streamingMessage.reset();scroll=1000000;
+    if(watchEnabled) {
+        watchGoal=std::move(value);
+        messages[*currentPrompt].activity=L"Watch mode \u00b7 Waiting for first screenshot";
+        SetTimer(app,WatchTimer,watchIntervalMs,nullptr);
+        PersistChat();InvalidateRect(app,nullptr,FALSE);
+        return;
+    }
+    busy=true;
     PersistChat();
-    try {worker->Start(apiHistory,generation,chat::ChatWorkspace(configDirectory,savedHistory.activeId));}catch(...){busy=false;messages[*currentPrompt].activity=L"LLM call \u00b7 Failed";messages.push_back({L"error",L"Unable to start the AI request. Please try again."});}
+    try {
+        if(workspace.empty())workspace=chat::ChatWorkspace(configDirectory,savedHistory.activeId);
+        worker->Start(apiHistory,generation,std::move(workspace));
+    }catch(...){busy=false;messages[*currentPrompt].activity=L"LLM call \u00b7 Failed";messages.push_back({L"error",L"Unable to start the AI request. Please try again."});}
     SetWindowTextW(sendButton,busy?L"Stop agent":L"Send message");InvalidateRect(sendButton,nullptr,TRUE);
     InvalidateRect(app,nullptr,TRUE);
 }
@@ -986,6 +1101,48 @@ void StopAgent() {
     streamingMessage.reset();currentPrompt.reset();
     SetWindowTextW(sendButton,L"Send message");InvalidateRect(sendButton,nullptr,TRUE);
     PersistChat();InvalidateRect(app,nullptr,TRUE);SetFocus(input);
+}
+void AddWatchLog(std::wstring text) {
+    messages.push_back({L"tool_display",std::move(text)});
+    scroll=1000000;
+    PersistChat();InvalidateRect(app,nullptr,FALSE);
+}
+void StopWatch(bool log) {
+    if(!watchEnabled)return;
+    watchEnabled=false;
+    watchGoal.clear();
+    KillTimer(app,WatchTimer);
+    UnregisterHotKey(app,WatchStopHotkey);
+    SetWindowTextW(watchButton,L"Watch mode");InvalidateRect(watchButton,nullptr,FALSE);
+    if(busy)StopAgent();
+    if(currentPrompt){messages[*currentPrompt].activity=L"Watch mode stopped";currentPrompt.reset();}
+    if(log)AddWatchLog(L"Watch mode stopped.");
+}
+void ToggleWatch() {
+    if(watchEnabled){StopWatch();return;}
+    if(busy){ShowModalMessage(app,L"Finish or stop the current request before starting Watch mode.",L"Watch mode",MB_OK);return;}
+    try {watchIntervalMs=static_cast<UINT>(chat::LoadConfig(configDirectory).watchIntervalSeconds)*1000;}
+    catch(const std::exception& error){ShowModalMessage(app,chat::Wide(error.what()).c_str(),L"Watch mode",MB_OK|MB_ICONERROR);return;}
+    if(!RegisterHotKey(app,WatchStopHotkey,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F8)) {
+        ShowModalMessage(app,L"Ctrl+Alt+F8 is unavailable. Free that shortcut before starting Watch mode.",L"Watch mode",MB_OK|MB_ICONERROR);
+        return;
+    }
+    watchEnabled=true;
+    SetWindowTextW(watchButton,L"Stop watch mode");InvalidateRect(watchButton,nullptr,FALSE);
+    AddWatchLog(L"Watch mode enabled. Send a task, then switch to the app you want to watch. Press Ctrl+Alt+F8 to stop.");
+    SetFocus(input);
+}
+void RunWatchCycle() {
+    if(!watchEnabled||watchGoal.empty()||busy||!IsWindowEnabled(app))return;
+    KillTimer(app,WatchTimer);
+    try {
+        worker->Start(apiHistory,generation,{},watchGoal);
+        busy=true;
+        SetWindowTextW(sendButton,L"Stop agent");InvalidateRect(sendButton,nullptr,FALSE);
+    }catch(...) {
+        StopWatch();
+        AddWatchLog(L"Could not start the Watch mode request.");
+    }
 }
 void RecallPrompt(bool previous) {
     std::vector<std::wstring> prompts;
@@ -1119,6 +1276,7 @@ bool SafeResponseLink(const std::wstring& href) {
 }
 int ChatImagePreview(HDC dc,const chat::MdRun& run,RECT rect,bool paint) {
     auto workspace=chat::ValidChatId(savedHistory.activeId)?configDirectory/L".workspace"/savedHistory.activeId:std::filesystem::path{};
+    if(auto item=ActiveChat();item&&!item->workspace.empty())workspace=item->workspace;
     auto source=chat::ResolveImageSource(workspace,run.href);
     auto image=chatImages.Get(source,paint);
     if(!image||image->width<=0) {
@@ -1334,11 +1492,13 @@ void DrawButton(const DRAWITEMSTRUCT& item) {
     HDC dc=item.hDC;RECT rect=item.rcItem;
     POINT cursor;GetCursorPos(&cursor);ScreenToClient(item.hwndItem,&cursor);
     bool hover=PtInRect(&rect,cursor)!=FALSE,pressed=(item.itemState&ODS_SELECTED)!=0;
-    bool caption=item.CtlID>=10;
+    bool caption=item.CtlID>=10&&item.CtlID<=12;
+    bool watch=item.CtlID==14;
     bool toggle=item.CtlID==4||item.CtlID==2;
     bool send=item.CtlID==5,clearAttachments=item.CtlID==6;
     bool modal=GetPropW(GetParent(item.hwndItem),L"ModalOriginalProc")!=nullptr;
     COLORREF background=(send||clearAttachments)?Surface:toggle?Background:caption?(modal?ModalHeader:RGB(28,28,28)):Panel;
+    if(watch&&watchEnabled)background=RGB(39,69,58);
     if(hover||pressed)background=item.CtlID==12?RGB(196,43,28):(pressed?RGB(62,62,62):RGB(47,47,47));
     if((send||clearAttachments)&&!hover&&!pressed&&composerBackdropBrush) {
         AlignComposerBrush(dc,item.hwndItem);FillRect(dc,&rect,composerBackdropBrush);
@@ -1363,8 +1523,8 @@ void DrawButton(const DRAWITEMSTRUCT& item) {
             POINT folder[]{{x-Px(10),y-Px(7)},{x-Px(3),y-Px(7)},{x,y-Px(4)},{x+Px(10),y-Px(4)},{x+Px(10),y+Px(7)},{x-Px(10),y+Px(7)},{x-Px(10),y-Px(7)}};
             auto pen=CreatePen(PS_SOLID,std::max(1,Px(1)),Ink);auto oldPen=SelectObject(dc,pen);Polyline(dc,folder,7);SelectObject(dc,oldPen);DeleteObject(pen);
             Line(dc,x-Px(10),y-Px(1),x+Px(10),y-Px(1),Ink,std::max(1,Px(1)));
-        } else Text(dc,item.CtlID==9?L"\uf264":L"\uf64d",icon,navIconFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
-        if(sidebarWide)Text(dc,item.CtlID==8?L"Open workspace":L"New chat",{Px(Space+32),0,rect.right-Px(Space),rect.bottom},bodyFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+        } else Text(dc,watch?L"\uf341":item.CtlID==9?L"\uf264":L"\uf64d",icon,navIconFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
+        if(sidebarWide)Text(dc,watch?(watchEnabled?L"Stop watch mode":L"Watch mode"):item.CtlID==8?L"Open workspace":L"New chat",{Px(Space+32),0,rect.right-Px(Space),rect.bottom},bodyFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
         Line(dc,rect.left,rect.bottom-1,rect.right,rect.bottom-1,Border);
         Line(dc,rect.right-1,rect.top,rect.right-1,rect.bottom,Border);
     } else {
@@ -1401,7 +1561,7 @@ LRESULT CALLBACK ModalChromeProc(HWND window,UINT message,WPARAM wParam,LPARAM l
     }
     return CallWindowProcW(original,window,message,wParam,lParam);
 }
-void InitModalChrome(HWND window,const wchar_t* title,int contentWidth,int contentHeight) {
+void InitModalChrome(HWND window,const wchar_t* title,int contentWidth,int contentHeight,bool centerOnMonitor) {
     SetWindowTextW(window,title);
     auto original=reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window,GWLP_WNDPROC));
     SetPropW(window,L"ModalOriginalProc",reinterpret_cast<HANDLE>(original));
@@ -1413,9 +1573,17 @@ void InitModalChrome(HWND window,const wchar_t* title,int contentWidth,int conte
     DWM_WINDOW_CORNER_PREFERENCE corners=DWMWCP_DONOTROUND;
     DwmSetWindowAttribute(window,DWMWA_WINDOW_CORNER_PREFERENCE,&corners,sizeof(corners));
     auto scale=[&](int n){return MulDiv(n,GetDpiForWindow(window),96);};
-    RECT owner{};GetWindowRect(GetParent(window),&owner);
+    auto owner=GetParent(window);
+    RECT target{};GetWindowRect(owner,&target);
     int width=scale(contentWidth),height=scale(contentHeight+Header);
-    SetWindowPos(window,nullptr,owner.left+(owner.right-owner.left-width)/2,owner.top+(owner.bottom-owner.top-height)/2,width,height,SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+    if(centerOnMonitor) {
+        MONITORINFO monitor{sizeof(monitor)};
+        if(GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&monitor)) {
+            target=monitor.rcWork;
+            width=std::min<LONG>(width,target.right-target.left);
+        }
+    }
+    SetWindowPos(window,nullptr,target.left+(target.right-target.left-width)/2,target.top+(target.bottom-target.top-height)/2,width,height,SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
     auto close=CreateWindowW(L"BUTTON",L"Close",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,width-scale(Header),0,scale(Header),scale(Header),window,reinterpret_cast<HMENU>(12),GetModuleHandleW(nullptr),nullptr);
     SetWindowLongPtrW(close,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(ButtonProc));
 }
@@ -1610,10 +1778,11 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         SendMessageW(historyList,LB_SETITEMHEIGHT,0,Px(36));
         historyButton=button(L"Chat history",9);
         workspaceButton=button(L"Open workspace",8);
+        watchButton=button(L"Watch mode",14);
         clearAttachmentsButton=button(L"Remove attachments",6);ShowWindow(clearAttachmentsButton,SW_HIDE);
         INITCOMMONCONTROLSEX commonControls{sizeof(commonControls),ICC_WIN95_CLASSES};InitCommonControlsEx(&commonControls);
         navTooltips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,window,nullptr,instance,nullptr);
-        for(auto control:{newButton,historyButton,workspaceButton,settingsButton,sidebarToggle,sendButton,clearAttachmentsButton}) {
+        for(auto control:{newButton,historyButton,workspaceButton,watchButton,settingsButton,sidebarToggle,sendButton,clearAttachmentsButton}) {
             TOOLINFOW tool{};tool.cbSize=sizeof(tool);tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;tool.hwnd=window;tool.uId=reinterpret_cast<UINT_PTR>(control);tool.lpszText=LPSTR_TEXTCALLBACKW;
             SendMessageW(navTooltips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
         }
@@ -1633,7 +1802,12 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         dpi=HIWORD(wParam);CreateFonts();auto rect=reinterpret_cast<RECT*>(lParam);
         SetWindowPos(window,nullptr,rect->left,rect->top,rect->right-rect->left,rect->bottom-rect->top,SWP_NOZORDER|SWP_NOACTIVATE);Layout();return 0;
     }
-    case WM_SIZE:Layout();return 0;
+    case WM_MOVE:
+        if(IsWindowVisible(window))SetTimer(window,WindowPlacementTimer,350,nullptr);
+        return 0;
+    case WM_SIZE:
+        if(IsWindowVisible(window))SetTimer(window,WindowPlacementTimer,350,nullptr);
+        Layout();return 0;
     case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize={Px(360),Px(540)};return 0;
     case WM_COMMAND:
         if(LOWORD(wParam)==9&&HIWORD(wParam)==BN_CLICKED){
@@ -1644,10 +1818,11 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             if(choice==999)SendMessageW(window,WM_COMMAND,8,0);else if(choice>=1000)OpenChat(choice-1000);return 0;
         }
         if(LOWORD(wParam)==7&&HIWORD(wParam)==LBN_SELCHANGE){auto index=SendMessageW(historyList,LB_GETCURSEL,0,0);if(index!=LB_ERR)OpenChat(static_cast<size_t>(index));return 0;}
-        if(LOWORD(wParam)==8&&HIWORD(wParam)==BN_CLICKED){try{auto path=chat::ChatWorkspace(configDirectory,savedHistory.activeId);ShellExecuteW(window,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL);}catch(const std::exception& error){ShowModalMessage(window,chat::Wide(error.what()).c_str(),L"Workspace",MB_OK|MB_ICONERROR);}return 0;}
+        if(LOWORD(wParam)==8&&HIWORD(wParam)==BN_CLICKED){ChooseWorkspace(window);return 0;}
+        if(LOWORD(wParam)==14&&HIWORD(wParam)==BN_CLICKED){ToggleWatch();return 0;}
         if(LOWORD(wParam)==6&&HIWORD(wParam)==BN_CLICKED){pendingAttachments.clear();Layout();SetFocus(input);return 0;}
         if(LOWORD(wParam)==4){sidebarExpanded=!sidebarExpanded;Layout();return 0;}
-        if(HIWORD(wParam)==BN_CLICKED){switch(LOWORD(wParam)){case 1:Reset();break;case 2:OpenSettings();break;case 5:if(busy)StopAgent();else Send();break;case 10:ShowWindow(window,SW_MINIMIZE);break;case 11:ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);break;case 12:PostMessageW(window,WM_CLOSE,0,0);break;}}
+        if(HIWORD(wParam)==BN_CLICKED){switch(LOWORD(wParam)){case 1:Reset();break;case 2:OpenSettings();break;case 5:if(busy){if(watchEnabled)StopWatch();else StopAgent();}else Send();break;case 10:ShowWindow(window,SW_MINIMIZE);break;case 11:ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);break;case 12:PostMessageW(window,WM_CLOSE,0,0);break;}}
         if(HIWORD(wParam)==EN_CHANGE&&LOWORD(wParam)==3){RedrawWindow(input,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE);if(!recallingPrompt){recalledPrompt.reset();promptRecallDraft.clear();}Layout(true);if(!restoringChat)SetTimer(window,9,700,nullptr);}
         return 0;
     case WM_NOTIFY: {
@@ -1655,6 +1830,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         if(notification->hwndFrom==navTooltips&&notification->code==TTN_GETDISPINFOW) {
             auto info=reinterpret_cast<NMTTDISPINFOW*>(lParam);
             auto control=reinterpret_cast<HWND>(info->hdr.idFrom);
+            if(control==watchButton){info->lpszText=const_cast<wchar_t*>(watchEnabled?L"Stop watch mode (Ctrl+Alt+F8)":L"Watch mode");return 0;}
             info->lpszText=const_cast<wchar_t*>(control==clearAttachmentsButton?L"Remove attachments":control==sendButton?(busy?L"Stop agent":L"Send message"):control==sidebarToggle?(sidebarWide?L"Collapse sidebar (Ctrl+B)":L"Expand sidebar (Ctrl+B)"):control==settingsButton?L"Settings":control==historyButton?L"Chat history":control==workspaceButton?L"Open workspace":L"New chat");
             return 0;
         }
@@ -1708,12 +1884,23 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
                 messages.push_back({result->reply.ok?L"assistant":L"error",std::move(result->reply.text)});
             }
             streamingMessage.reset();
-            currentPrompt.reset();PersistChat();
+            currentPrompt.reset();
+            if(watchEnabled) {
+                if(result->watchComplete||!result->reply.ok)StopWatch(false);
+                else SetTimer(window,WatchTimer,watchIntervalMs,nullptr);
+            }
+            PersistChat();
         }
         scroll=1000000;InvalidateRect(window,nullptr,FALSE);return 0;
     }
     case WM_APP+2:if(!historyError.empty()){auto error=std::move(historyError);historyError.clear();ShowModalMessage(window,error.c_str(),L"Chat history",MB_OK|MB_ICONERROR);}return 0;
     case WM_TIMER:
+        if(wParam==WatchTimer){RunWatchCycle();return 0;}
+        if(wParam==WindowPlacementTimer) {
+            KillTimer(window,WindowPlacementTimer);
+            try{chat::SaveWindowState(configDirectory,window);}catch(...){}
+            return 0;
+        }
         if(wParam==11){if(chatImages.Poll()){if(scroll>=std::max(0,conversationExtent-conversationPage)-Px(24))scroll=1000000;InvalidateRect(window,&layout.conversation,FALSE);}return 0;}
         if(wParam==9){KillTimer(window,9);PersistChat();return 0;}
         if(wParam==10&&dragText) {
@@ -1725,6 +1912,9 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             }
             return 0;
         }break;
+    case WM_HOTKEY:
+        if(wParam==WatchStopHotkey){StopWatch();return 0;}
+        break;
     case WM_KEYDOWN:
         if(wParam=='C'&&(GetKeyState(VK_CONTROL)&0x8000)){UpdateWindow(window);CopyChatSelection();return 0;}
         if(wParam=='A'&&(GetKeyState(VK_CONTROL)&0x8000)){textAnchor={0,0};textEnd={messages.size(),0};InvalidateRect(window,&layout.conversation,FALSE);return 0;}
@@ -1796,10 +1986,13 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     }
     case WM_ERASEBKGND:return 1;
     case WM_CLOSE:
+        StopWatch();
         try{chat::SaveWindowState(configDirectory,window);}catch(const std::exception& error){ShowModalMessage(window,chat::Wide(error.what()).c_str(),L"Window position",MB_OK|MB_ICONERROR);}
         break;
     case WM_QUERYENDSESSION:try{chat::SaveWindowState(configDirectory,window);}catch(...){}return TRUE;
     case WM_DESTROY:
+        StopWatch(false);
+        KillTimer(window,WindowPlacementTimer);
         KillTimer(window,11);
         KillTimer(window,9);if(busy)StopAgent();else PersistChat();
         if(worker){worker->Stop();worker.reset();}
@@ -1819,7 +2012,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
     WNDCLASSW windowClass{};windowClass.lpfnWndProc=WindowProc;windowClass.hInstance=instance;windowClass.lpszClassName=L"ChatHarness";windowClass.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     windowClass.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));RegisterClassW(&windowClass);
     auto savedWindow=chat::LoadWindowState(configDirectory);
-    RECT bounds=savedWindow?savedWindow->normal:RECT{CW_USEDEFAULT,CW_USEDEFAULT,0,0};
+    RECT bounds=savedWindow?chat::VisibleWindowRect(savedWindow->normal):RECT{CW_USEDEFAULT,CW_USEDEFAULT,0,0};
     // The client area draws the title bar and owns its caption buttons.
     constexpr DWORD windowStyle=WS_THICKFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_CLIPCHILDREN;
     HWND window=CreateWindowW(windowClass.lpszClassName,L"",windowStyle,bounds.left,bounds.top,savedWindow?bounds.right-bounds.left:1120,savedWindow?bounds.bottom-bounds.top:820,nullptr,nullptr,instance,nullptr);
@@ -1827,10 +2020,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
     auto smallIcon=LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED);
     SendMessageW(window,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(smallIcon));
     if(savedWindow){auto rect=chat::VisibleWindowRect(savedWindow->normal,GetDpiForWindow(window));SetWindowPos(window,nullptr,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE);}
-    int showCommand=!savedWindow||savedWindow->maximized?SW_SHOWMAXIMIZED:SW_SHOWNORMAL;
+    bool maximize=!savedWindow||savedWindow->maximized;
+    int showCommand=maximize?SW_SHOWMAXIMIZED:SW_SHOWNORMAL;
     ShowWindow(window,showCommand);
-    // A launcher's initial hidden state must not hide the restored interactive window.
-    if(!IsWindowVisible(window))ShowWindow(window,showCommand);
+    // The launcher's startup state can override the first ShowWindow call.
+    if(!IsWindowVisible(window)||IsIconic(window)||((IsZoomed(window)!=FALSE)!=maximize))ShowWindow(window,showCommand);
     SetFocus(input);
     ACCEL toggle{FVIRTKEY|FCONTROL,'B',4};auto shortcuts=CreateAcceleratorTableW(&toggle,1);
     MSG message;BOOL status;while((status=GetMessageW(&message,nullptr,0,0))>0){if(!TranslateAcceleratorW(window,shortcuts,&message)){TranslateMessage(&message);DispatchMessageW(&message);}}

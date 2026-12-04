@@ -11,6 +11,7 @@ struct SavedChat {
     std::string id;
     std::wstring title, draft;
     std::vector<Message> messages, context;
+    std::filesystem::path workspace;
 };
 struct ChatHistory {
     std::string activeId;
@@ -31,7 +32,7 @@ inline SavedChat NewSavedChat(const std::filesystem::path& directory,const ChatH
         bool exists=false;for(const auto& chat:history.chats)if(chat.id==id)exists=true;
         if(exists||std::filesystem::exists(directory/L".workspace"/id))continue;
         std::filesystem::create_directories(directory/L".workspace");
-        if(std::filesystem::create_directory(directory/L".workspace"/id))return {id,L"New conversation",{},{},{}};
+        if(std::filesystem::create_directory(directory/L".workspace"/id))return {id,L"New conversation",{},{},{},{}};
     }
     throw std::runtime_error("Could not allocate a unique chat workspace.");
 }
@@ -73,6 +74,8 @@ inline ChatHistory LoadChatHistory(const std::filesystem::path& directory) {
             SavedChat chat;chat.id=item.at("id").get<std::string>();
             if(!ValidChatId(chat.id)||!ids.insert(chat.id).second)throw std::runtime_error("Invalid chat ID.");
             chat.title=Wide(item.at("title").get<std::string>());chat.draft=Wide(item.value("draft",std::string{}));
+            chat.workspace=Wide(item.value("workspace",std::string{}));
+            if(!chat.workspace.empty()&&!chat.workspace.is_absolute())throw std::runtime_error("Invalid chat workspace path.");
             chat.messages=ReadHistoryMessages(item.at("messages"),false);chat.context=ReadHistoryMessages(item.at("context"),true);
             result.chats.push_back(std::move(chat));
         }
@@ -82,7 +85,11 @@ inline ChatHistory LoadChatHistory(const std::filesystem::path& directory) {
 }
 inline void SaveChatHistory(const std::filesystem::path& directory,const ChatHistory& history) {
     nlohmann::json json={{"version",1},{"active_chat_id",history.activeId},{"chats",nlohmann::json::array()}};
-    for(const auto& chat:history.chats)json["chats"].push_back({{"id",chat.id},{"title",Utf8(chat.title)},{"draft",Utf8(chat.draft)},{"messages",HistoryMessages(chat.messages)},{"context",HistoryMessages(chat.context)}});
+    for(const auto& chat:history.chats) {
+        nlohmann::json item={{"id",chat.id},{"title",Utf8(chat.title)},{"draft",Utf8(chat.draft)},{"messages",HistoryMessages(chat.messages)},{"context",HistoryMessages(chat.context)}};
+        if(!chat.workspace.empty())item["workspace"]=Utf8(chat.workspace.wstring());
+        json["chats"].push_back(std::move(item));
+    }
     auto bytes=json.dump(2);
     if(bytes.size()>256ULL*1024*1024)throw std::runtime_error("Chat history exceeds the 256 MiB storage limit.");
     auto temporary=directory/L"chat-history.json.tmp",destination=directory/L"chat-history.json";

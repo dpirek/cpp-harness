@@ -137,8 +137,10 @@ std::string BuildPayload(const Config& config, const std::vector<Message>& messa
             {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 120}, {"description", "Time limit; defaults to 30 seconds."}}}
         }}, {"required", Json::array({"command"})}, {"additionalProperties", false}}}
     }}};
-    auto tools=Json::array({tool,Json::parse(ComputerDefinition())});
-    for(const auto& definition:config.extraTools)tools.push_back(Json::parse(definition));
+    auto tools=Json::array();
+    if(!config.watchMode)tools.push_back(tool);
+    tools.push_back(Json::parse(ComputerDefinition()));
+    if(!config.watchMode)for(const auto& definition:config.extraTools)tools.push_back(Json::parse(definition));
     Json payload{{"model", config.model}, {"messages", history}, {"max_tokens", 2048}, {"stream", true}, {"stream_options",{{"include_usage",true}}}, {"tools", tools}, {"tool_choice", "auto"}};
     payload.erase("max_tokens");
     if(config.tokenLimitField!="none")payload[config.tokenLimitField]=2048;

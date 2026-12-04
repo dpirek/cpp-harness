@@ -47,12 +47,13 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
     std::unique_ptr<McpClient> mcp;
     Config requestConfig=config;
     const auto& workingDirectory=workspace.empty()?directory:workspace;
-    try {
+    if(!config.watchMode)try {
         mcp=std::make_unique<McpClient>(LoadMcpConfig(directory),workingDirectory,cancel,[&](const std::wstring& text){emit(UpdateKind::Tool,text);});
         requestConfig.extraTools=mcp->Definitions();
     }catch(const std::exception& error){emit(UpdateKind::Tool,Wide(error.what()));}
-    for(int round=0;round<config.maxModelTurns;++round) {
+    for(int round=0;config.watchMode||round<config.maxModelTurns;++round) {
         if(cancel.IsCancelled()){result.reply.cancelled=true;break;}
+        bool lastTurn=!config.watchMode&&round==config.maxModelTurns-1;
         auto active=metrics;++active.calls;active.elapsedMs=GetTickCount64()-started;emit(UpdateKind::Status,CallActivity(active,L"Waiting for response"));
         bool firstDelta=true;auto callStarted=GetTickCount64();
         auto reply=Complete(requestConfig,history,cancel,endpoint,[&](const std::wstring& delta){
@@ -71,8 +72,13 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
         for(auto& call:reply.toolCalls) {
             if(cancel.IsCancelled()){result.reply.cancelled=true;break;}
             nlohmann::json output;
-            if(round==config.maxModelTurns-1||totalTools>=config.maxToolCalls) {
-                output={{"error","Agent step limit reached; this command was not run."}};
+            const bool canRun=!lastTurn&&totalTools<config.maxToolCalls;
+            if(config.watchMode&&canRun)++totalTools;
+            if(!canRun) {
+                output={{"error",config.watchMode?"This action was deferred to the next Watch cycle.":"Agent step limit reached; this command was not run."}};
+            } else if(config.watchMode&&call.name!="computer") {
+                output={{"error","Watch mode only supports the computer tool."}};
+                emit(UpdateKind::Tool,L"Tool rejected \u00b7 "+Wide(call.name));
             } else if(mcp&&mcp->HasTool(call.name)) {
                 auto args=nlohmann::json::parse(call.arguments,nullptr,false);
                 if(!args.is_object())output={{"error","MCP tool arguments must be a JSON object."}};
@@ -87,7 +93,7 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
                     emit(UpdateKind::Tool,display.substr(0,4000)+(display.size()>4000?L"\n[output truncated]":L""));
                 }
             } else if(call.name=="computer") {
-                ++totalTools;
+                if(!config.watchMode)++totalTools;
                 auto args=nlohmann::json::parse(call.arguments,nullptr,false);
                 status(L"Computer running");
                 emit(UpdateKind::Tool,L"Computer action\n"+ToolOutput(Wide(args.is_discarded()?call.arguments:args.dump())));
@@ -132,7 +138,13 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
             image.attachments=std::move(screenshots);history.push_back(std::move(image));
         }
         if(result.reply.cancelled)break;
-        if(round==config.maxModelTurns-1||totalTools>=config.maxToolCalls){result.reply.text=L"Stopped at the agent step limit. Send a follow-up to continue.";break;}
+        if(lastTurn||totalTools>=config.maxToolCalls) {
+            if(config.watchMode) {
+                result.reply.ok=true;
+                result.reply.text=L"Continuing after the next screenshot.";
+            }else result.reply.text=L"Stopped at the agent step limit. Send a follow-up to continue.";
+            break;
+        }
     }
     metrics.elapsedMs=GetTickCount64()-started;result.reply.metrics=metrics;
     result.history=std::move(history);return result;

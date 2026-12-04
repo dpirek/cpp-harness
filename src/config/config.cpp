@@ -30,6 +30,7 @@ void ValidateConfig(const Config& config,bool requireKey) {
     if(config.systemPrompt.size()>131072||config.systemPrompt.find('\0')!=config.systemPrompt.npos)throw std::runtime_error("System prompt must be at most 128 KiB and cannot contain null characters.");
     if(config.maxModelTurns<1||config.maxModelTurns>100)throw std::runtime_error("Maximum model turns must be between 1 and 100.");
     if(config.maxToolCalls<1||config.maxToolCalls>1000)throw std::runtime_error("Maximum tool calls must be between 1 and 1000.");
+    if(config.watchIntervalSeconds<1||config.watchIntervalSeconds>3600)throw std::runtime_error("Watch interval must be between 1 and 3600 seconds.");
     if(requireKey&&config.key.empty())throw std::runtime_error("Open Settings and enter an API key.");
     if(config.key.find_first_of("\r\n")!=config.key.npos)throw std::runtime_error("The API key contains an invalid newline.");
     if(config.key.find('\0')!=config.key.npos)throw std::runtime_error("The API key contains a null character.");
@@ -53,6 +54,7 @@ void SaveConfig(const std::filesystem::path& directory,const Config& config) {
     auto json=nlohmann::json{{"url",config.url},{"model",config.model},{"protected_key",bytes},{"max_model_turns",config.maxModelTurns},{"max_tool_calls",config.maxToolCalls},{"system_prompt",config.systemPrompt}};
     json["auth_header"]=config.authHeader;json["models_url"]=config.modelsUrl;
     json["token_limit_field"]=config.tokenLimitField;json["stream_usage"]=config.streamUsage;
+    json["watch_interval_seconds"]=config.watchIntervalSeconds;
     auto temporary=directory/L"provider-settings.json.tmp",destination=directory/L"provider-settings.json";
     {std::ofstream file(temporary,std::ios::binary|std::ios::trunc);file<<json.dump(2);file.flush();if(!file)throw std::runtime_error("Could not save provider settings.");}
     if(!MoveFileExW(temporary.c_str(),destination.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Could not replace provider settings.");
@@ -73,6 +75,7 @@ Config LoadConfig(const std::filesystem::path& directory,bool requireKey) {
                 return value.get<int>();
             };
             config.maxModelTurns=readLimit("max_model_turns",8,100);config.maxToolCalls=readLimit("max_tool_calls",16,1000);
+            config.watchIntervalSeconds=readLimit("watch_interval_seconds",15,3600);
             auto bytes=json.at("protected_key").get<std::vector<unsigned char>>();
             DATA_BLOB encrypted{static_cast<DWORD>(bytes.size()),bytes.data()},plain{};
             if(!CryptUnprotectData(&encrypted,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain))throw std::runtime_error("key");

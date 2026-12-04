@@ -100,7 +100,9 @@ int main(int argc,char** argv) {
             Message call{L"assistant",L""};call.toolCalls.push_back({"call-one","computer",R"({"action":"screenshot"})"});
             Message result{L"tool",L"{}"};result.toolCallId="call-one";
             history.chats[0].title=L"Saved chat";history.chats[0].draft=L"Unsent draft";history.chats[0].messages={request,visible};history.chats[0].context={request,call,result};history.chats.push_back(second);
+            history.chats[0].workspace=store/L"Selected \u65e5 workspace";
             SaveChatHistory(store,history);auto loaded=LoadChatHistory(store);
+            Check(loaded.chats[0].workspace==history.chats[0].workspace&&loaded.chats[1].workspace.empty(),"History restores the selected folder per chat and supports history without a selection");
             Check(loaded.activeId==first.id&&loaded.chats.size()==2&&loaded.chats[0].draft==L"Unsent draft"&&loaded.chats[0].messages[1].role==L"partial","History preserves active chat drafts and interrupted messages");
             Check(loaded.chats[0].context[0].text==request.text&&loaded.chats[0].context[0].attachments[0].data=="document contents"&&loaded.chats[0].context[1].toolCalls[0].name=="computer"&&loaded.chats[0].context[2].toolCallId=="call-one","History preserves Unicode attachments tool calls and matching results");
             Check(!std::filesystem::exists(store/L"chat-history.json.tmp"),"History is atomically replaced");

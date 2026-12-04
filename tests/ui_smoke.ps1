@@ -470,13 +470,22 @@ try {
   $targetX=$work.Left+[Math]::Min(80,$work.Width-$targetWidth);$targetY=$work.Top+[Math]::Min(60,$work.Height-$targetHeight)
   foreach($offset in @(0,60,20,80,0)){$null=[UiCheck]::SetWindowPos($window,[IntPtr]::Zero,$targetX,$targetY,$targetWidth-$offset,$targetHeight,0x14)}
   $expectedBounds=New-Object UiCheck+Rect;$null=[UiCheck]::GetWindowRect($window,[ref]$expectedBounds)
+  $statePath=Join-Path $isolated 'window-state.json'
+  for($attempt=0;$attempt -lt 30;$attempt++) {
+   if(Test-Path -LiteralPath $statePath){
+    $placement=Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    if(!$placement.maximized -and $placement.left -eq $expectedBounds.Left -and $placement.top -eq $expectedBounds.Top -and $placement.right -eq $expectedBounds.Right -and $placement.bottom -eq $expectedBounds.Bottom){break}
+   }
+   Start-Sleep -Milliseconds 100
+  }
+  if($attempt -eq 30){throw 'Moving and resizing must save window placement before the app closes.'}
   SaveWindowPreview $window 'resized-header-preview.png'
   foreach($state in @('normal','minimized')) {
    if($state -eq 'minimized'){$null=[UiCheck]::ShowWindow($window,6)}
    $null=[UiCheck]::SendMessage([UiCheck]::GetDlgItem($window,12),0xf5,[IntPtr]::Zero,[IntPtr]::Zero)
    if(!$process.WaitForExit(5000)){throw 'Window placement test could not close app.'}
    if(!(Test-Path -LiteralPath (Join-Path $isolated 'window-state.json'))){throw 'Window placement was not saved.'}
-   $process=Start-Process -FilePath $Executable -WindowStyle Hidden -PassThru
+   $process=Start-Process -FilePath $Executable -WindowStyle Maximized -PassThru
    $null=$process.WaitForInputIdle(5000);$window=[UiCheck]::Find($process.Id)
    if($window -eq [IntPtr]::Zero -or ![UiCheck]::IsWindowVisible($window) -or [UiCheck]::IsZoomed($window) -or [UiCheck]::IsIconic($window)){throw 'Normal/minimized close must restore a normal visible window.'}
    $actualBounds=New-Object UiCheck+Rect;$null=[UiCheck]::GetWindowRect($window,[ref]$actualBounds)

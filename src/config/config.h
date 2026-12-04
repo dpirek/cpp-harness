@@ -16,6 +16,8 @@ struct Config {
     std::string systemPrompt = DefaultSystemPrompt();
     int maxModelTurns = 8;
     int maxToolCalls = 16;
+    int watchIntervalSeconds = 15;
+    bool watchMode = false; // Runtime mode, never persisted.
     std::vector<std::string> extraTools; // Runtime tool definitions; never persisted.
 };
 // Saved settings override environment values, which override the UTF-8 .env file.

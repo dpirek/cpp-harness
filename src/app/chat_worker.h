@@ -14,13 +14,14 @@ struct Result {
     bool final = true;
     UpdateKind kind = UpdateKind::Delta;
     std::vector<Message> history;
+    bool watchComplete = false;
 };
 class ChatWorker {
 public:
     using Delivery = std::function<void(Result)>;
     ChatWorker(std::filesystem::path directory, Delivery delivery, Endpoint endpoint = {});
     ~ChatWorker();
-    void Start(std::vector<Message> messages, unsigned generation, std::filesystem::path workspace = {});
+    void Start(std::vector<Message> messages, unsigned generation, std::filesystem::path workspace = {}, std::wstring watchGoal = {});
     void Cancel();
     void Stop();
 private:
@@ -29,6 +30,7 @@ private:
         unsigned generation;
         std::shared_ptr<Cancellation> cancel;
         std::filesystem::path workspace;
+        std::wstring watchGoal;
     };
     void Loop();
     std::filesystem::path directory_;

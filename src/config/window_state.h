@@ -26,18 +26,24 @@ inline std::optional<WindowState> LoadWindowState(const std::filesystem::path& d
         auto coordinate=[&](const char* name){const auto& value=json.at(name);if(!value.is_number_integer()||value < -1000000||value > 1000000)throw std::runtime_error("Invalid window bounds.");return value.get<LONG>();};
         RECT rect{coordinate("left"),coordinate("top"),coordinate("right"),coordinate("bottom")};
         if(rect.right<=rect.left||rect.bottom<=rect.top)return {};
-        return WindowState{VisibleWindowRect(rect),json.at("maximized").get<bool>()};
+        return WindowState{rect,json.at("maximized").get<bool>()};
     }catch(...){return {};}
 }
 inline void SaveWindowState(const std::filesystem::path& directory,HWND window) {
     WINDOWPLACEMENT placement{sizeof(placement)};
     if(!GetWindowPlacement(window,&placement))throw std::runtime_error("Could not read window position.");
-    RECT rect=placement.rcNormalPosition;
-    // WINDOWPLACEMENT uses workspace coordinates; save screen coordinates for restoration.
-    MONITORINFO monitor{sizeof(monitor)};
-    if(GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor))
-        OffsetRect(&rect,monitor.rcWork.left-monitor.rcMonitor.left,monitor.rcWork.top-monitor.rcMonitor.top);
-    bool maximized=placement.showCmd==SW_SHOWMAXIMIZED||((placement.showCmd==SW_SHOWMINIMIZED||placement.showCmd==SW_MINIMIZE)&&(placement.flags&WPF_RESTORETOMAXIMIZED));
+    const bool minimized=IsIconic(window)!=FALSE,zoomed=IsZoomed(window)!=FALSE;
+    RECT rect{};
+    if(!minimized&&!zoomed) {
+        if(!GetWindowRect(window,&rect))throw std::runtime_error("Could not read window bounds.");
+    }else {
+        rect=placement.rcNormalPosition;
+        // WINDOWPLACEMENT uses workspace coordinates; persist screen coordinates.
+        MONITORINFO monitor{sizeof(monitor)};
+        if(GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor))
+            OffsetRect(&rect,monitor.rcWork.left-monitor.rcMonitor.left,monitor.rcWork.top-monitor.rcMonitor.top);
+    }
+    bool maximized=zoomed||(minimized&&(placement.flags&WPF_RESTORETOMAXIMIZED));
     auto json=nlohmann::json{{"version",1},{"left",rect.left},{"top",rect.top},{"right",rect.right},{"bottom",rect.bottom},{"maximized",maximized}};
     auto temporary=directory/L"window-state.json.tmp",destination=directory/L"window-state.json";
     {std::ofstream file(temporary,std::ios::binary|std::ios::trunc);file<<json.dump(2);file.flush();if(!file)throw std::runtime_error("Could not save window position.");}
