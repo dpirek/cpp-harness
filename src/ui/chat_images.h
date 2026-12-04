@@ -27,7 +27,7 @@ class ChatImageCache {
     std::map<std::wstring,Entry> entries;
     unsigned long long clock=0;
 public:
-    std::shared_ptr<ChatImage> Get(const std::wstring& source);
+    std::shared_ptr<ChatImage> Get(const std::wstring& source,bool load=true);
     bool Poll();
 };
 }

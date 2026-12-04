@@ -26,6 +26,7 @@ add_library(harness_core STATIC
     src/tools/mcp_client.cpp src/tools/mcp_client.h
     src/tools/powershell_tool.cpp src/tools/powershell_tool.h
     src/ui/markdown.cpp src/ui/markdown.h src/ui/code_format.h
+    src/ui/chat_images.cpp src/ui/chat_images.h
 )
 target_compile_features(harness_core PUBLIC cxx_std_17)
 set_target_properties(harness_core PROPERTIES CXX_EXTENSIONS OFF)

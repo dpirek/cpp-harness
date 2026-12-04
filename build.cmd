@@ -18,7 +18,7 @@ if errorlevel 1 exit /b 1
 
 :build
 if not exist build mkdir build
-set "COMMON_SOURCES=src\ui\markdown.cpp src\config\config.cpp src\client\chat_client.cpp src\client\stream_decoder.cpp src\tools\powershell_tool.cpp src\tools\computer_tool.cpp src\tools\mcp_client.cpp src\agent\agent.cpp src\app\chat_worker.cpp"
+set "COMMON_SOURCES=src\ui\markdown.cpp src\ui\chat_images.cpp src\config\config.cpp src\client\chat_client.cpp src\client\stream_decoder.cpp src\tools\powershell_tool.cpp src\tools\computer_tool.cpp src\tools\mcp_client.cpp src\agent\agent.cpp src\app\chat_worker.cpp"
 set "CPP_FLAGS=/nologo /W4 /EHsc /std:c++17 /DUNICODE /D_UNICODE /I src /I third_party"
 cl /nologo /w /TC /c /DMD4C_USE_UTF16 third_party\md4c\md4c.c /Fobuild\md4c.obj
 if errorlevel 1 exit /b %errorlevel%

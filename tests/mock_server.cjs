@@ -9,6 +9,14 @@ const server = http.createServer((req, res) => {
   req.on('data', chunk => data += chunk);
   req.on('end', () => {
     if(req.method==='GET') {
+      if(req.url==='/image.bmp') {
+        if(req.headers.authorization||req.headers.cookie){res.writeHead(400).end();return;}
+        const bmp=Buffer.alloc(62);bmp.write('BM');bmp.writeUInt32LE(62,2);bmp.writeUInt32LE(54,10);bmp.writeUInt32LE(40,14);bmp.writeInt32LE(2,18);bmp.writeInt32LE(1,22);bmp.writeUInt16LE(1,26);bmp.writeUInt16LE(24,28);bmp[56]=255;bmp[58]=255;
+        res.setHeader('Content-Type','image/bmp');res.end(bmp);return;
+      }
+      if(req.url==='/image-redirect'){res.writeHead(302,{Location:'/image.bmp'}).end();return;}
+      if(req.url==='/image-invalid'){res.end('this is not an image');return;}
+      if(req.url==='/image-missing'){res.writeHead(404).end();return;}
       if(req.url==='/corporate/catalog?api-version=fixture'){res.writeHead(req.headers['api-key']==='test-key'&&!req.headers.authorization?200:401);res.end('{"data": [{"id":"corporate"}]}');return;}
       if(req.url==='/keyless/models') {res.writeHead(req.headers.authorization===undefined?200:400);res.end('{"data":[{"id":"local-model"}]}');return;}
       if(req.headers.authorization!=='Bearer test-key'){res.writeHead(401).end();return;}
@@ -201,7 +209,7 @@ server.listen(0, '127.0.0.1', () => {
   const testExecutable=executableFlag<0?(ui?'build/chat-preview.exe':'build/chat-tests.exe'):process.argv[executableFlag+1];
   if(!testExecutable){console.error('--test-executable requires a path');server.close();process.exitCode=1;return;}
   const child = ui ? spawn('powershell',['-NoProfile','-ExecutionPolicy','Bypass','-File','tests/ui_smoke.ps1','-Executable',path.resolve(testExecutable),'-ModelServerPort',String(server.address().port),...(process.argv.includes('--skip-computer-access')?['-SkipComputerAccess']:[])],{stdio:'inherit',windowsHide:true}) : spawn(path.resolve(testExecutable), [String(server.address().port)], {stdio:'inherit', windowsHide:true});
-  const timer = setTimeout(() => { child.kill(); console.error('Test deadline exceeded'); }, 30000);
+  const timer = setTimeout(() => { child.kill(); console.error('Test deadline exceeded'); }, 45000);
   child.on('error', error => { console.error(error.message); clearTimeout(timer);server.close();process.exitCode=1; });
   child.on('exit', code => { clearTimeout(timer);server.closeAllConnections();server.close();if(ui&&attachmentRequests!==1){console.error('Expected one request with dropped attachment contents');process.exitCode=1;}else process.exitCode=code ?? 1; });
 });

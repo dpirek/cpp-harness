@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "ui/chat_images.h"
+#include "common/text_encoding.h"
 #include <gdiplus.h>
 #include <winhttp.h>
 #include <algorithm>
@@ -71,7 +72,15 @@ std::wstring ResolveImageSource(const std::filesystem::path& workspace,const std
     if(workspace.empty()||source.find(L"://")!=source.npos||source.rfind(L"\\\\",0)==0||source.rfind(L"//",0)==0)return {};
     try {
         auto root=std::filesystem::weakly_canonical(workspace);
-        auto path=std::filesystem::path(source);path=std::filesystem::weakly_canonical(path.is_absolute()?path:root/path);
+        auto encoded=Utf8(source);std::string decoded;
+        auto hex=[](char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;};
+        for(size_t i=0;i<encoded.size();++i) {
+            if(encoded[i]=='%'&&i+2<encoded.size()&&hex(encoded[i+1])>=0&&hex(encoded[i+2])>=0){decoded+=static_cast<char>(hex(encoded[i+1])*16+hex(encoded[i+2]));i+=2;}
+            else decoded+=encoded[i];
+        }
+        if(decoded.find('\0')!=decoded.npos)return {};
+        auto local=Wide(decoded);if(local.rfind(L"\\\\",0)==0||local.rfind(L"//",0)==0)return {};
+        auto path=std::filesystem::path(local);path=std::filesystem::weakly_canonical(path.is_absolute()?path:root/path);
         auto a=root.begin(),b=path.begin();
         for(;a!=root.end();++a,++b)if(b==path.end()||_wcsicmp(a->c_str(),b->c_str())!=0)return {};
         if(b==path.end())return {};
@@ -104,9 +113,9 @@ std::shared_ptr<ChatImage> LoadChatImage(const std::wstring& source) {
     }catch(...){result->error=L"Image unavailable (missing, unsupported, or too large)";}
     return result;
 }
-std::shared_ptr<ChatImage> ChatImageCache::Get(const std::wstring& source) {
+std::shared_ptr<ChatImage> ChatImageCache::Get(const std::wstring& source,bool load) {
     auto& entry=entries[source];entry.used=++clock;
-    if(!entry.image&&!entry.pending.valid()) {
+    if(load&&(!entry.image||(!entry.image->bitmap&&entry.image->error.empty()))&&!entry.pending.valid()) {
         size_t active=0;for(const auto& pair:entries)active+=pair.second.pending.valid()?1:0;
         if(active<4) {
             try{entry.pending=std::async(std::launch::async,[source]{return LoadChatImage(source);});}
@@ -122,12 +131,18 @@ bool ChatImageCache::Poll() {
         changed=true;
     }
     // Bound decoded bitmap memory; in-flight jobs never capture the cache or UI.
-    size_t bytes=0;for(const auto& pair:entries)if(pair.second.image)bytes+=static_cast<size_t>(pair.second.image->width)*pair.second.image->height*4;
-    while(bytes>64*1024*1024||entries.size()>256) {
+    size_t bytes=0;for(const auto& pair:entries)if(pair.second.image&&pair.second.image->bitmap)bytes+=static_cast<size_t>(pair.second.image->width)*pair.second.image->height*4;
+    while(bytes>64*1024*1024) {
+        auto oldest=entries.end();
+        for(auto it=entries.begin();it!=entries.end();++it)if(it->second.image&&it->second.image->bitmap&&!it->second.pending.valid()&&(oldest==entries.end()||it->second.used<oldest->second.used))oldest=it;
+        if(oldest==entries.end())break;
+        bytes-=static_cast<size_t>(oldest->second.image->width)*oldest->second.image->height*4;
+        DeleteObject(oldest->second.image->bitmap);oldest->second.image->bitmap=nullptr;
+    }
+    while(entries.size()>256) {
         auto oldest=entries.end();
         for(auto it=entries.begin();it!=entries.end();++it)if(!it->second.pending.valid()&&(oldest==entries.end()||it->second.used<oldest->second.used))oldest=it;
         if(oldest==entries.end())break;
-        if(oldest->second.image)bytes-=static_cast<size_t>(oldest->second.image->width)*oldest->second.image->height*4;
         entries.erase(oldest);
     }
     return changed;

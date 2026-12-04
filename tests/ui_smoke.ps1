@@ -123,6 +123,8 @@ try {
  SaveWindowPreview $window 'sidebar-collapsed-preview.png'
  $settings=[UiCheck]::GetDlgItem($window,2)
  if($settings -eq [IntPtr]::Zero){throw 'Settings button missing.'}
+ $settingsBounds=New-Object UiCheck+Rect;$null=[UiCheck]::GetWindowRect($settings,[ref]$settingsBounds)
+ if($settingsBounds.Left -ne $collapsedNav.Left -or $settingsBounds.Right -ne $collapsedNav.Right -or ($settingsBounds.Bottom-$settingsBounds.Top) -ne ($collapsedNav.Bottom-$collapsedNav.Top)){throw 'Collapsed Settings must fill a sidebar row like New chat.'}
  $null=[UiCheck]::PostMessage($window,0x111,[IntPtr]2,$settings)
  $dialog=[IntPtr]::Zero
  for($attempt=0;$attempt -lt 50;$attempt++){Start-Sleep -Milliseconds 100;$dialog=[UiCheck]::FindDialog($process.Id);if($dialog -ne [IntPtr]::Zero){break}}

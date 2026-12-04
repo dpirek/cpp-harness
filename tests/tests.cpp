@@ -11,6 +11,7 @@
 #include "ui/code_format.h"
 #include "tools/mcp_client.h"
 #include "ui/markdown.h"
+#include "ui/chat_images.h"
 #include "common/tool_format.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -68,6 +69,16 @@ int main(int argc,char** argv) {
         Check(entityText==L"& \U0001f680 \u00a9 <script>alert(1)</script>","Markdown entity decoding and literal HTML");
         auto incompleteMarkdown=ParseMarkdown(L"**unfinished\n\n```xml\n<root>");
         Check(incompleteMarkdown.size()==2&&incompleteMarkdown[0].runs[0].text==L"**unfinished"&&incompleteMarkdown[1].kind==MdKind::Code&&incompleteMarkdown[1].text.find(L"<root>")!=std::wstring::npos,"Incomplete streamed Markdown remains readable");
+        auto images=ParseMarkdown(L"Before ![A **bold** &amp; caption](<images/my plot.png>) after ![](https://example.com/image?id=1&x=2)");
+        Check(images.size()==1&&images[0].runs.size()==4&&images[0].runs[1].style==MdImage&&images[0].runs[1].href==L"images/my plot.png"&&images[0].runs[1].text==L"A bold & caption"&&images[0].runs[2].text==L" after "&&images[0].runs[3].style==MdImage&&images[0].runs[3].text.empty(),"Markdown image sources and alt text preserve surrounding text and empty captions");
+        auto imageTable=ParseMarkdown(L"| Preview |\n| --- |\n| ![plot](plot.png) |\n");
+        Check(imageTable[0].rows[1][0].runs[0].style==MdImage,"Markdown images remain available in table cells");
+        auto fitted=FitChatImage(1600,900,400,420),portrait=FitChatImage(300,1200,400,420),fittedSmall=FitChatImage(80,40,400,420);
+        Check(fitted.cx==400&&fitted.cy==225&&portrait.cx==105&&portrait.cy==420&&fittedSmall.cx==80&&fittedSmall.cy==40&&FitChatImage(0,0,400,420).cx==0,"Chat images preserve aspect ratio, fit both bounds, and never upscale");
+        auto imageRoot=std::filesystem::current_path()/L"build"/L"image-workspace";
+        Check(ResolveImageSource(imageRoot,L"plots/chart.png")==std::filesystem::weakly_canonical(imageRoot/L"plots/chart.png").wstring()&&ResolveImageSource(imageRoot,L"../secret.png").empty()&&ResolveImageSource(imageRoot,L"file:///C:/secret.png").empty()&&ResolveImageSource(imageRoot,L"https://example.com/chart.png")==L"https://example.com/chart.png","Image sources resolve in the chat workspace and reject traversal and unsupported schemes");
+        Check(ImageLink(L"https://example.com/IMAGE.PNG?version=2#preview")&&!ImageLink(L"https://example.com/page")&&!LoadChatImage(L"")->bitmap,"Image links recognize case and query strings; missing images fail gracefully");
+        Check(ResolveImageSource(imageRoot,L"my%20plot.png")==std::filesystem::weakly_canonical(imageRoot/L"my plot.png").wstring()&&ResolveImageSource(imageRoot,L"%2e%2e/secret.png").empty(),"Image paths decode URL escapes before workspace containment checks");
         if(argc==2&&std::string(argv[1])=="--live") {
             Cancellation cancel;
             auto reply=Complete(LoadConfig(std::filesystem::current_path()),{{L"user",L"Reply with exactly: Harness connected"}},cancel);
@@ -242,6 +253,22 @@ int main(int argc,char** argv) {
         Check(!ParseReply(200,R"({"choices":[{"message":{"content":"  "}}]})").ok,"Blank content rejected");
         Check(ParseReply(422,"validation details").text.find(L"validation details")!=std::wstring::npos,"HTTP errors display provider response text");
         Endpoint endpoint;endpoint.host=L"127.0.0.1";endpoint.port=static_cast<unsigned short>(std::stoi(argv[1]));endpoint.secure=false;endpoint.timeoutMs=3000;
+        {
+            auto base=L"http://127.0.0.1:"+Wide(argv[1]);
+            auto remoteImage=LoadChatImage(base+L"/image.bmp");
+            Check(remoteImage->bitmap&&remoteImage->width==2&&remoteImage->height==1,"HTTP images decode without sending provider credentials");
+            Check(LoadChatImage(base+L"/image-redirect")->bitmap!=nullptr,"Image downloads follow HTTP redirects");
+            Check(!LoadChatImage(base+L"/image-invalid")->bitmap&&!LoadChatImage(base+L"/image-missing")->bitmap,"Invalid image payloads and HTTP errors produce fallback states");
+            auto localPath=directory/L"preview.bmp";
+            unsigned char bmp[62]{};bmp[0]='B';bmp[1]='M';bmp[2]=62;bmp[10]=54;bmp[14]=40;bmp[18]=2;bmp[22]=1;bmp[26]=1;bmp[28]=24;bmp[56]=255;bmp[58]=255;
+            {std::ofstream imageFile(localPath,std::ios::binary);imageFile.write(reinterpret_cast<char*>(bmp),sizeof(bmp));}
+            Check(LoadChatImage(localPath.wstring())->bitmap!=nullptr,"Workspace image files decode from disk");
+            ChatImageCache cache;Check(!cache.Get(localPath.wstring()),"Images load asynchronously");
+            auto deadline=std::chrono::steady_clock::now()+5s;bool ready=false;
+            while(std::chrono::steady_clock::now()<deadline){if(cache.Poll()){ready=true;break;}std::this_thread::sleep_for(10ms);}
+            Check(ready&&cache.Get(localPath.wstring())->bitmap,"Image cache publishes decoded images for repaint");
+            std::filesystem::remove(localPath);
+        }
         {
             using Json=nlohmann::json;
             auto mcpDirectory=directory/L"mcp-test";std::filesystem::create_directories(mcpDirectory);

@@ -16,6 +16,7 @@
 #include <map>
 #include <shellapi.h>
 #include "ui/markdown.h"
+#include "ui/chat_images.h"
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"comctl32.lib")
 #include "app/chat_worker.h"
@@ -33,7 +34,7 @@ constexpr COLORREF Ink=RGB(240,240,240), Muted=RGB(148,148,148), Border=RGB(48,4
 constexpr int Header=48, Space=24, MaxPromptLines=6;
 HWND conversationScroll,historyList,workspaceButton,historyButton;
 HWND app,input,newButton,settingsButton,sidebarToggle,sendButton,clearAttachmentsButton,navTooltips,minButton,maxButton,closeButton;
-HFONT bodyFont,labelFont,headingFont,smallFont,codeFont,navIconFont,captionIconFont;
+HFONT bodyFont,labelFont,smallFont,codeFont,navIconFont,captionIconFont;
 HANDLE iconFontResource=nullptr;
 std::map<std::pair<int,unsigned>,HFONT> markdownFonts;
 struct ResponseLink {RECT rect;std::wstring href;};
@@ -66,6 +67,7 @@ std::vector<chat::Message> apiHistory;
 std::vector<chat::Attachment> pendingAttachments;
 std::unique_ptr<chat::ChatWorker> worker;
 chat::ChatHistory savedHistory;
+chat::ChatImageCache chatImages;
 int hoveredChat=-1;
 std::string pressedDeleteChat;
 bool historyWritable=true,restoringChat=false;
@@ -143,9 +145,9 @@ void Round(HDC dc,RECT rect,COLORREF color,int radius) {
 }
 void CreateFonts() {
     for(const auto& font:markdownFonts)DeleteObject(font.second);markdownFonts.clear();
-    for(auto font:{bodyFont,labelFont,headingFont,smallFont,codeFont,navIconFont,captionIconFont})if(font)DeleteObject(font);
+    for(auto font:{bodyFont,labelFont,smallFont,codeFont,navIconFont,captionIconFont})if(font)DeleteObject(font);
     auto make=[](int size,int weight){return CreateFontW(-Px(size),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");};
-    bodyFont=make(16,FW_NORMAL);labelFont=make(14,FW_SEMIBOLD);headingFont=make(28,FW_SEMIBOLD);smallFont=make(13,FW_NORMAL);
+    bodyFont=make(16,FW_NORMAL);labelFont=make(14,FW_SEMIBOLD);smallFont=make(13,FW_NORMAL);
     codeFont=CreateFontW(-Px(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
     auto icon=[](int size){return CreateFontW(-Px(size),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,ANTIALIASED_QUALITY,0,L"bootstrap-icons");};
     navIconFont=icon(18);captionIconFont=icon(14);
@@ -209,7 +211,7 @@ void Layout(bool promptOnly=false) {
     MoveWindow(workspaceButton,0,sidebarWide?height-Px(120):Px(Header+72+56*2),sideWidth,Px(56),TRUE);
     ShowWindow(workspaceButton,SW_SHOW);
     MoveWindow(newButton,0,Px(Header+72),sideWidth,Px(56),TRUE);
-    MoveWindow(settingsButton,iconLeft,height-Px(56),Px(40),Px(40),TRUE);
+    MoveWindow(settingsButton,sidebarWide?iconLeft:0,height-Px(56),sidebarWide?Px(40):sideWidth,sidebarWide?Px(40):Px(56),TRUE);
     MoveWindow(sidebarToggle,iconLeft,Px(Header+16),Px(40),Px(40),TRUE);
     SetWindowTextW(sidebarToggle,sidebarWide?L"Collapse sidebar":L"Expand sidebar");
     }
@@ -1115,6 +1117,27 @@ bool SafeResponseLink(const std::wstring& href) {
     if(href.find_first_of(L"\r\n\t")!=href.npos||href.find(L'\0')!=href.npos)return false;
     return _wcsnicmp(href.c_str(),L"https://",8)==0||_wcsnicmp(href.c_str(),L"http://",7)==0||_wcsnicmp(href.c_str(),L"mailto:",7)==0;
 }
+int ChatImagePreview(HDC dc,const chat::MdRun& run,RECT rect,bool paint) {
+    auto workspace=chat::ValidChatId(savedHistory.activeId)?configDirectory/L".workspace"/savedHistory.activeId:std::filesystem::path{};
+    auto source=chat::ResolveImageSource(workspace,run.href);
+    auto image=chatImages.Get(source,paint);
+    if(!image||image->width<=0) {
+        std::wstring label=image?image->error:L"Loading image...";
+        if(!run.text.empty())label+=L" · "+run.text;
+        if(paint){Round(dc,{rect.left,rect.top,rect.right,rect.top+Px(48)},Surface,Px(6));Text(dc,label,{rect.left+Px(12),rect.top,rect.right-Px(12),rect.top+Px(48)},smallFont,Muted,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);}
+        return Px(56);
+    }
+    auto size=chat::FitChatImage(image->width,image->height,rect.right-rect.left,Px(420));
+    if(paint&&image->bitmap&&size.cx>0&&size.cy>0) {
+        auto memory=CreateCompatibleDC(dc);auto previous=SelectObject(memory,image->bitmap);
+        int saved=SaveDC(dc);SetStretchBltMode(dc,HALFTONE);SetBrushOrgEx(dc,0,0,nullptr);
+        StretchBlt(dc,rect.left,rect.top,size.cx,size.cy,memory,0,0,image->width,image->height,SRCCOPY);
+        RestoreDC(dc,saved);SelectObject(memory,previous);DeleteDC(memory);
+        if(chat::WebImageSource(source))responseLinks.push_back({{rect.left,rect.top,rect.left+size.cx,rect.top+size.cy},source});
+    }
+    else if(paint){Round(dc,{rect.left,rect.top,rect.left+size.cx,rect.top+size.cy},Surface,Px(6));Text(dc,L"Loading image...",{rect.left+Px(12),rect.top,rect.left+size.cx,rect.top+size.cy},smallFont,Muted,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);}
+    return size.cy+Px(12);
+}
 int RichText(HDC dc,const std::vector<chat::MdRun>& runs,RECT rect,bool paint,COLORREF color,int heading=0,int align=0,bool bold=false) {
     struct Piece {std::wstring text,href;HFONT font;unsigned style;int x,width,ascent,height;};
     std::vector<Piece> line;int y=rect.top,x=0,ascent=0,descent=0;
@@ -1134,6 +1157,10 @@ int RichText(HDC dc,const std::vector<chat::MdRun>& runs,RECT rect,bool paint,CO
         y+=ascent+descent+Px(4);line.clear();x=ascent=descent=0;
     };
     for(const auto& run:runs) {
+        if((run.style&chat::MdImage)||((run.style&chat::MdLink)&&chat::ImageLink(run.href))) {
+            if(!line.empty())flush();
+            y+=ChatImagePreview(dc,run,{rect.left,y,rect.right,y},paint);continue;
+        }
         unsigned style=run.style|(bold?chat::MdBold:0);HFONT font=MarkdownFont(heading,style);
         SelectObject(dc,font);TEXTMETRICW tm{};GetTextMetricsW(dc,&tm);
         size_t position=0;
@@ -1195,13 +1222,19 @@ int ResponseText(HDC dc,const std::wstring& value,RECT rect,bool paint,COLORREF 
     }
     return y-rect.top;
 }
+int UserImagePreviews(HDC dc,const std::wstring& text,RECT rect,bool paint) {
+    int y=rect.top;
+    auto render=[&](const std::vector<chat::MdRun>& runs){for(const auto& run:runs)if((run.style&chat::MdImage)||((run.style&chat::MdLink)&&chat::ImageLink(run.href)))y+=ChatImagePreview(dc,run,{rect.left,y,rect.right,y},paint);};
+    for(const auto& block:chat::ParseMarkdown(text)){render(block.runs);for(const auto& row:block.rows)for(const auto& cell:row)render(cell.runs);}
+    return y-rect.top;
+}
 int MessageHeight(HDC dc,const chat::Message& message,int width) {
     bool user=message.role==L"user";
     int textWidth=user?width*3/4-Px(32):width;
     if(!user)return ResponseText(dc,message.text,{0,0,textWidth,0},false,Ink,message.role==L"assistant"||message.role==L"streaming"||message.role==L"partial")+ActivityHeight(dc,message,width);
     RECT rect{0,0,textWidth,0};SelectObject(dc,bodyFont);
     DrawTextW(dc,message.text.c_str(),-1,&rect,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
-    return rect.bottom+(user?Px(24):0)+ActivityHeight(dc,message,width);
+    return rect.bottom+UserImagePreviews(dc,message.text,{0,0,textWidth,0},false)+Px(24)+ActivityHeight(dc,message,width);
 }
 void ComposerBackground(HDC dc) {
     auto rect=layout.composer;int width=rect.right-rect.left,height=rect.bottom-rect.top;
@@ -1254,11 +1287,6 @@ void Paint(HDC dc) {
     int sectionTop=Px(Header+72+56+32);
     if(sidebarWide)Text(dc,L"CHAT HISTORY",{Px(24),sectionTop,sideWidth-Px(24),sectionTop+Px(20)},labelFont,Muted,DT_SINGLELINE|DT_NOPREFIX);
     SaveDC(dc);IntersectClipRect(dc,r.conversation.left,r.conversation.top,r.conversation.right,r.conversation.bottom);
-    if(messages.empty()) {
-        int top=r.conversation.top;
-        Text(dc,L"What can we build?",{r.column.left,top,r.column.right,top+Px(40)},headingFont);
-        Text(dc,L"Ask a question, describe what you want to create, or drop images and documents.",{r.column.left,top+Px(52),r.column.right,top+Px(104)},bodyFont,Muted);
-    }
     int width=r.column.right-r.column.left;
     std::vector<int> heights;heights.reserve(messages.size());
     int total=0;for(const auto& message:messages){int height=MessageHeight(dc,message,width);heights.push_back(height);total+=height+Px(Space);}
@@ -1283,7 +1311,12 @@ void Paint(HDC dc) {
         if(user)Round(dc,{left,y,r.column.right,y+contentHeight},Surface,Px(20));
         int padding=user?Px(16):0,topPadding=user?Px(12):0;
         auto color=message.role==L"error"?RGB(244,161,148):message.role==L"tool_display"?Muted:Ink;
-        if(user)Text(dc,message.text,{left+padding,y+topPadding,r.column.right-padding,y+contentHeight},bodyFont,color);
+        if(user) {
+            RECT textRect{left+padding,y+topPadding,r.column.right-padding,y+topPadding};SelectObject(dc,bodyFont);
+            DrawTextW(dc,message.text.c_str(),-1,&textRect,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
+            Text(dc,message.text,textRect,bodyFont,color);
+            UserImagePreviews(dc,message.text,{left+padding,textRect.bottom,r.column.right-padding,y+contentHeight},true);
+        }
         else ResponseText(dc,message.text,{left,y,r.column.right,y+contentHeight},true,color,message.role==L"assistant"||message.role==L"streaming"||message.role==L"partial");
         if(!message.activity.empty())Text(dc,message.activity,{left+Px(16),y+contentHeight+Px(8),r.column.right-Px(16),y+height},smallFont,Muted);
         captureText=false;y+=height+Px(Space);
@@ -1540,8 +1573,12 @@ void OpenTranscript() {
 LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
     switch(message) {
     case WM_NCCALCSIZE:
-        if(wParam){auto params=reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);if(IsZoomed(window)){MONITORINFO monitor{sizeof(monitor)};GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor);params->rgrc[0]=monitor.rcWork;}return 0;}
-        break;
+        if(IsZoomed(window)) {
+            auto& rect=wParam?reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0]:*reinterpret_cast<RECT*>(lParam);
+            MONITORINFO monitor{sizeof(monitor)};
+            if(GetMonitorInfoW(MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST),&monitor))rect=monitor.rcWork;
+        }
+        return 0;
     case WM_NCHITTEST: {
         POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};ScreenToClient(window,&point);RECT rect;GetClientRect(window,&rect);
         if(!IsZoomed(window)) {
@@ -1589,7 +1626,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             for(const auto& item:savedHistory.chats)if(item.id==savedHistory.activeId){messages=item.messages;apiHistory=item.context;restoringChat=true;SetWindowTextW(input,item.draft.c_str());restoringChat=false;chat::ChatWorkspace(configDirectory,item.id);break;}
             PersistChat();scroll=1000000;
         }catch(const std::exception& error){historyWritable=false;historyError=chat::Wide(error.what());PostMessageW(window,WM_APP+2,0,0);PersistChat();}
-        RefreshChats();DragAcceptFiles(window,TRUE);DragAcceptFiles(input,TRUE);
+        RefreshChats();DragAcceptFiles(window,TRUE);DragAcceptFiles(input,TRUE);SetTimer(window,11,100,nullptr);
         return 0;
     }
     case WM_DPICHANGED: {
@@ -1677,6 +1714,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     }
     case WM_APP+2:if(!historyError.empty()){auto error=std::move(historyError);historyError.clear();ShowModalMessage(window,error.c_str(),L"Chat history",MB_OK|MB_ICONERROR);}return 0;
     case WM_TIMER:
+        if(wParam==11){if(chatImages.Poll()){if(scroll>=std::max(0,conversationExtent-conversationPage)-Px(24))scroll=1000000;InvalidateRect(window,&layout.conversation,FALSE);}return 0;}
         if(wParam==9){KillTimer(window,9);PersistChat();return 0;}
         if(wParam==10&&dragText) {
             POINT point{};GetCursorPos(&point);ScreenToClient(window,&point);
@@ -1762,10 +1800,11 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         break;
     case WM_QUERYENDSESSION:try{chat::SaveWindowState(configDirectory,window);}catch(...){}return TRUE;
     case WM_DESTROY:
+        KillTimer(window,11);
         KillTimer(window,9);if(busy)StopAgent();else PersistChat();
         if(worker){worker->Stop();worker.reset();}
         {MSG pending;while(PeekMessageW(&pending,window,WM_APP+1,WM_APP+1,PM_REMOVE))delete reinterpret_cast<chat::Result*>(pending.lParam);}
-        for(auto font:{bodyFont,labelFont,headingFont,smallFont,codeFont,navIconFont,captionIconFont})if(font)DeleteObject(font);
+        for(auto font:{bodyFont,labelFont,smallFont,codeFont,navIconFont,captionIconFont})if(font)DeleteObject(font);
         for(const auto& font:markdownFonts)DeleteObject(font.second);markdownFonts.clear();
         if(iconFontResource)RemoveFontMemResourceEx(iconFontResource);
         if(composerBackdropBrush)DeleteObject(composerBackdropBrush);
@@ -1781,7 +1820,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
     windowClass.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));RegisterClassW(&windowClass);
     auto savedWindow=chat::LoadWindowState(configDirectory);
     RECT bounds=savedWindow?savedWindow->normal:RECT{CW_USEDEFAULT,CW_USEDEFAULT,0,0};
-    HWND window=CreateWindowW(windowClass.lpszClassName,L"",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,bounds.left,bounds.top,savedWindow?bounds.right-bounds.left:1120,savedWindow?bounds.bottom-bounds.top:820,nullptr,nullptr,instance,nullptr);
+    // The client area draws the title bar and owns its caption buttons.
+    constexpr DWORD windowStyle=WS_THICKFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_CLIPCHILDREN;
+    HWND window=CreateWindowW(windowClass.lpszClassName,L"",windowStyle,bounds.left,bounds.top,savedWindow?bounds.right-bounds.left:1120,savedWindow?bounds.bottom-bounds.top:820,nullptr,nullptr,instance,nullptr);
     if(!window)return 1;
     auto smallIcon=LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED);
     SendMessageW(window,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(smallIcon));
