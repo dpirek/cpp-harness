@@ -123,6 +123,8 @@ Enabled servers connect and discover tools at the beginning of each prompt. The 
 
 MCP configuration, including environment values and HTTP headers, is encrypted for the current Windows account in `mcp-servers.json`. Do not distribute this personal configuration file with the app. App distribution still needs only the executable and third-party license notices; local MCP servers may require their own runtimes and dependencies.
 
+For a local server that expects credentials in its environment, choose it under **Settings → MCP → Environment variables**. Enter the variable name and masked value, click **Set**, then **Save**. **Test connections** uses draft values before saving. For Microsoft’s Azure DevOps MCP server, `--authentication envvar` uses `ADO_MCP_AUTH_TOKEN`, and `--authentication pat` uses `PERSONAL_ACCESS_TOKEN` with a base64-encoded `email:PAT` value. [Azure DevOps MCP authentication setup](https://github.com/microsoft/azure-devops-mcp/blob/main/docs/GETTINGSTARTED.md#authentication)
+
 ## Source layout
 
 ```text

@@ -423,8 +423,87 @@ std::wstring EditorJson(const nlohmann::json& value) {
 struct McpEditorState {
     std::future<std::wstring> check;
     std::shared_ptr<chat::Cancellation> cancel;
+    std::map<std::string,nlohmann::json> environment;
+    bool environmentChanged=false;
     ~McpEditorState(){if(cancel)cancel->Cancel();}
 };
+constexpr int McpEnvServer=206,McpEnvName=207,McpEnvValue=208,McpEnvSet=209,McpEnvRemove=210,McpEnvNames=211;
+nlohmann::json McpDraft(HWND page) {
+    auto config=nlohmann::json::parse(chat::Utf8(ControlText(page,201)),nullptr,false);
+    if(config.is_discarded())throw std::runtime_error("Invalid MCP JSON. Check quotes, commas, and braces.");
+    chat::ValidateMcpConfig(config);
+    auto state=reinterpret_cast<McpEditorState*>(GetWindowLongPtrW(page,DWLP_USER));
+    for(auto& server:config["mcpServers"].items()) {
+        if(!server.value().contains("command"))continue;
+        auto saved=state->environment.find(server.key());
+        if(saved==state->environment.end())continue;
+        auto env=saved->second;
+        if(server.value().contains("env"))env.update(server.value()["env"]);
+        server.value()["env"]=std::move(env);
+    }
+    chat::ValidateMcpConfig(config);
+    return config;
+}
+void RefreshMcpEnvServers(HWND page,const McpEditorState& state,const nlohmann::json& json);
+void ShowMcpDraft(HWND page,McpEditorState& state,nlohmann::json config) {
+    state.environment.clear();
+    for(auto& server:config["mcpServers"].items()) {
+        auto& definition=server.value();
+        if(definition.contains("env")) {
+            state.environment.emplace(server.key(),std::move(definition["env"]));
+            definition.erase("env");
+        }
+    }
+    SetDlgItemTextW(page,201,EditorJson(config).c_str());
+    RefreshMcpEnvServers(page,state,config);
+}
+void ShowMcpEnvNames(HWND page,const McpEditorState& state) {
+    auto found=state.environment.find(chat::Utf8(ControlText(page,McpEnvServer)));
+    std::wstring names;
+    if(found!=state.environment.end())for(const auto& variable:found->second.items()) {
+        if(!names.empty())names+=L", ";
+        names+=chat::Wide(variable.key());
+    }
+    SetDlgItemTextW(page,McpEnvNames,names.empty()?L"Values are encrypted on save.":(L"Set for this server: "+names).c_str());
+}
+void RefreshMcpEnvServers(HWND page,const McpEditorState& state,const nlohmann::json& json) {
+    auto combo=GetDlgItem(page,McpEnvServer);
+    auto previous=ControlText(page,McpEnvServer);
+    SendMessageW(combo,CB_RESETCONTENT,0,0);
+    WPARAM selected=0;
+    if(json.is_object()&&json.contains("mcpServers")&&json["mcpServers"].is_object()) {
+        for(const auto& server:json["mcpServers"].items()) {
+            if(!server.value().is_object()||!server.value().contains("command"))continue;
+            auto name=chat::Wide(server.key());
+            auto index=SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));
+            if(index>=0&&name==previous)selected=static_cast<WPARAM>(index);
+        }
+    }
+    SendMessageW(combo,CB_SETCURSEL,selected,0);
+    ShowMcpEnvNames(page,state);
+}
+void EditMcpEnvironment(HWND page,McpEditorState& state,bool remove) {
+    const auto server=chat::Utf8(ControlText(page,McpEnvServer));
+    const auto name=ControlText(page,McpEnvName);
+    const auto value=ControlText(page,McpEnvValue);
+    if(server.empty())throw std::runtime_error("Choose a local MCP server. Local servers have a command in the JSON editor.");
+    if(name.empty()||name.find_first_of(L"=\r\n")!=name.npos)throw std::runtime_error("Enter a valid environment variable name.");
+    if(!remove&&value.empty())throw std::runtime_error("Enter the environment variable value.");
+    auto config=McpDraft(page);
+    auto& definition=config["mcpServers"].at(server);
+    auto env=definition.value("env",nlohmann::json::object());
+    for(auto entry=env.begin();entry!=env.end();) {
+        if(_wcsicmp(chat::Wide(entry.key()).c_str(),name.c_str())==0)entry=env.erase(entry);
+        else ++entry;
+    }
+    if(!remove)env[chat::Utf8(name)]=chat::Utf8(value);
+    definition["env"]=std::move(env);
+    chat::ValidateMcpConfig(config);
+    ShowMcpDraft(page,state,std::move(config));
+    state.environmentChanged=true;
+    SetDlgItemTextW(page,McpEnvValue,L"");
+    SetDlgItemTextW(page,202,remove?L"Variable removed from the draft. Click Save to keep the change.":L"Variable set for this server. Test connections or click Save to keep it.");
+}
 INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) {
     auto state=reinterpret_cast<McpEditorState*>(GetWindowLongPtrW(window,DWLP_USER));
     if(message==WM_INITDIALOG) {
@@ -434,20 +513,31 @@ INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) 
             auto child=CreateWindowExW((style&WS_BORDER)?WS_EX_CLIENTEDGE:0,type,text,WS_CHILD|WS_VISIBLE|style,scale(x),scale(y),scale(w),scale(h),window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
             SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(id==201?codeFont:bodyFont),TRUE);return child;
         };
-        control(L"STATIC",L"Configure local commands or remote MCP URLs as JSON.\nEnabled servers connect on your next prompt. Save to keep changes.",0,0,24,16,592,52);
-        auto editor=control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|WS_VSCROLL|WS_HSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_WANTRETURN,201,24,80,592,204);
+        control(L"STATIC",L"Configure local commands or remote MCP URLs as JSON.\nSet local-server secrets under Environment variables.",0,0,24,12,592,48);
+        auto editor=control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|WS_VSCROLL|WS_HSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_WANTRETURN,201,24,64,592,164);
         SendMessageW(editor,EM_SETLIMITTEXT,256*1024,0);
-        control(L"EDIT",L"Use Test connections to discover available tools.\nServer credentials are encrypted with your Windows account.",WS_BORDER|ES_MULTILINE|ES_READONLY|WS_VSCROLL,202,24,296,592,64);
-        control(L"BUTTON",L"Test connections",WS_TABSTOP,203,24,378,156,32);
-        control(L"BUTTON",L"Example",WS_TABSTOP,204,192,378,100,32);
-        control(L"BUTTON",L"Disable",WS_TABSTOP,205,300,378,84,32);
+        control(L"EDIT",L"Use Test connections to discover available tools.",WS_BORDER|ES_MULTILINE|ES_READONLY|WS_VSCROLL,202,24,236,592,56);
+        control(L"BUTTON",L"Test connections",WS_TABSTOP,203,24,300,156,32);
+        control(L"BUTTON",L"Example",WS_TABSTOP,204,192,300,100,32);
+        control(L"BUTTON",L"Disable",WS_TABSTOP,205,300,300,84,32);
+        control(L"STATIC",L"Environment variables",0,0,24,348,592,24);
+        control(L"STATIC",L"Local server",0,0,24,376,136,22);
+        control(L"STATIC",L"Variable name",0,0,170,376,156,22);
+        control(L"STATIC",L"Secret value",0,0,336,376,126,22);
+        control(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,McpEnvServer,24,400,136,160);
+        control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL,McpEnvName,170,400,156,32);
+        auto secret=control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL|ES_PASSWORD,McpEnvValue,336,400,126,32);
+        SendMessageW(secret,EM_SETPASSWORDCHAR,0x25cf,0);
+        control(L"BUTTON",L"Set",WS_TABSTOP,McpEnvSet,472,400,58,32);
+        control(L"BUTTON",L"Remove",WS_TABSTOP,McpEnvRemove,540,400,76,32);
+        control(L"STATIC",L"Values are encrypted on save.",SS_ENDELLIPSIS,McpEnvNames,24,438,592,24);
         control(L"BUTTON",L"Save",WS_TABSTOP|BS_DEFPUSHBUTTON,IDOK,396,378,100,32);
         control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,506,378,110,32);
         nlohmann::json config={{"mcpServers",nlohmann::json::object()}};
         try{config=chat::LoadMcpConfig(configDirectory);}catch(const std::exception& error){SetDlgItemTextW(window,202,chat::Wide(error.what()).c_str());}
-        SetDlgItemTextW(window,201,EditorJson(config).c_str());
-        SetDlgItemTextW(window,205,config.value("enabled",true)?L"Disable":L"Enable");
         state=new McpEditorState;SetWindowLongPtrW(window,DWLP_USER,reinterpret_cast<LONG_PTR>(state));
+        SetDlgItemTextW(window,205,config.value("enabled",true)?L"Disable":L"Enable");
+        ShowMcpDraft(window,*state,std::move(config));
         SetFocus(editor);return FALSE;
     }
     if(message==WM_COMMAND) {
@@ -455,11 +545,23 @@ INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) 
         if(id==201&&HIWORD(wParam)==EN_CHANGE) {
             auto config=nlohmann::json::parse(chat::Utf8(ControlText(window,201)),nullptr,false);
             if(config.is_object()&&(!config.contains("enabled")||config["enabled"].is_boolean()))SetDlgItemTextW(window,205,config.value("enabled",true)?L"Disable":L"Enable");
+            if(state)RefreshMcpEnvServers(window,*state,config);
+            return TRUE;
+        }
+        if(id==McpEnvServer&&HIWORD(wParam)==CBN_SELCHANGE) {
+            SetDlgItemTextW(window,McpEnvValue,L"");
+            ShowMcpEnvNames(window,*state);
+            return TRUE;
+        }
+        if(id==McpEnvSet||id==McpEnvRemove) {
+            try{EditMcpEnvironment(window,*state,id==McpEnvRemove);}
+            catch(const std::exception& error){SetDlgItemTextW(window,202,chat::Wide(error.what()).c_str());}
             return TRUE;
         }
         if(id==IDCANCEL||id==IDOK){SendMessageW(GetParent(window),WM_COMMAND,id,0);return TRUE;}
         if(id==204) {
             if(ControlText(window,201)!=L"{\r\n  \"mcpServers\": {}\r\n}"&&ControlText(window,201)!=L"{\n  \"mcpServers\": {}\n}"&&ShowModalMessage(window,L"Replace the current editor text with disabled example servers?",L"MCP example",MB_YESNO|MB_ICONQUESTION)!=IDYES)return TRUE;
+            state->environment.clear();
             SetDlgItemTextW(window,201,LR"({
   "mcpServers": {
     "local-example": {
@@ -475,14 +577,14 @@ INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) 
       "headers": {"Authorization": "Bearer YOUR_TOKEN"}
     }
   }
-})");return TRUE;
+})");
+            RefreshMcpEnvServers(window,*state,nlohmann::json::parse(chat::Utf8(ControlText(window,201)),nullptr,false));
+            return TRUE;
         }
         if(id==203||id==205) {
             try {
-                auto config=nlohmann::json::parse(chat::Utf8(ControlText(window,201)),nullptr,false);
-                if(config.is_discarded())throw std::runtime_error("Invalid JSON. Check quotes, commas, and braces.");
-                chat::ValidateMcpConfig(config);
-                if(id==205){config["enabled"]=!config.value("enabled",true);chat::SaveMcpConfig(configDirectory,config);SetDlgItemTextW(window,201,EditorJson(config).c_str());SetDlgItemTextW(window,205,config["enabled"].get<bool>()?L"Disable":L"Enable");SetDlgItemTextW(window,202,config["enabled"].get<bool>()?L"MCP enabled for new prompts. Saved servers retained.":L"MCP disabled for new prompts. Saved servers retained.");return TRUE;}
+                auto config=McpDraft(window);
+                if(id==205){bool enabled=!config.value("enabled",true);config["enabled"]=enabled;chat::SaveMcpConfig(configDirectory,config);ShowMcpDraft(window,*state,std::move(config));state->environmentChanged=false;SetDlgItemTextW(window,205,enabled?L"Disable":L"Enable");SetDlgItemTextW(window,202,enabled?L"MCP enabled for new prompts. Saved servers retained.":L"MCP disabled for new prompts. Saved servers retained.");return TRUE;}
                 if(state->check.valid())return TRUE;
                 state->cancel=std::make_shared<chat::Cancellation>();auto cancel=state->cancel;
                 state->check=std::async(std::launch::async,[config,cancel] {
@@ -496,7 +598,7 @@ INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) 
                     }catch(const std::exception& error){result+=chat::Wide(error.what());}
                     return result;
                 });
-                EnableWindow(GetDlgItem(window,203),FALSE);EnableWindow(GetDlgItem(window,IDOK),FALSE);EnableWindow(GetDlgItem(window,201),FALSE);EnableWindow(GetDlgItem(window,204),FALSE);EnableWindow(GetDlgItem(window,205),FALSE);
+                for(int field:{203,IDOK,201,204,205,McpEnvServer,McpEnvName,McpEnvValue,McpEnvSet,McpEnvRemove})EnableWindow(GetDlgItem(window,field),FALSE);
                 SetDlgItemTextW(window,202,L"Connecting to MCP servers...");SetTimer(window,1,100,nullptr);
             }catch(const std::exception& error){SetDlgItemTextW(window,202,chat::Wide(error.what()).c_str());}
             return TRUE;
@@ -504,7 +606,7 @@ INT_PTR CALLBACK McpSettingsProc(HWND window,UINT message,WPARAM wParam,LPARAM) 
     }
     if(message==WM_TIMER&&state&&state->check.valid()&&state->check.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
         auto result=state->check.get();SetDlgItemTextW(window,202,result.c_str());KillTimer(window,1);
-        for(int id:{203,IDOK,201,204,205})EnableWindow(GetDlgItem(window,id),TRUE);return TRUE;
+        for(int id:{203,IDOK,201,204,205,McpEnvServer,McpEnvName,McpEnvValue,McpEnvSet,McpEnvRemove})EnableWindow(GetDlgItem(window,id),TRUE);return TRUE;
     }
     if(message==WM_CLOSE){SendMessageW(GetParent(window),WM_COMMAND,IDCANCEL,0);return TRUE;}
     if(message==WM_DESTROY){KillTimer(window,1);SetWindowLongPtrW(window,DWLP_USER,0);delete state;return TRUE;}
@@ -1136,9 +1238,7 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 auto authHeader=ControlText(state->provider,111),modelsUrl=ControlText(state->provider,112);
                 auto tokenLimitField=ControlText(state->provider,113);bool streamUsage=IsDlgButtonChecked(state->provider,114)==BST_CHECKED;
                 bool providerChanged=tokenLimitField!=state->tokenLimitField||streamUsage!=state->streamUsage||authHeader!=state->authHeader||modelsUrl!=state->modelsUrl||url!=state->url||key!=state->key||model!=state->model||modelTurns!=state->modelTurns||toolCalls!=state->toolCalls||systemPrompt!=state->systemPrompt||watchInterval!=state->watchInterval;
-                auto mcp=nlohmann::json::parse(chat::Utf8(mcpText),nullptr,false);
-                if(mcp.is_discarded())throw std::runtime_error("Invalid MCP JSON. Check quotes, commas, and braces.");
-                chat::ValidateMcpConfig(mcp);
+                auto mcp=McpDraft(state->mcp);
                 chat::Config config;config.url=chat::Utf8(url);config.key=chat::Utf8(key);config.model=chat::Utf8(model);
                 config.tokenLimitField=chat::Utf8(tokenLimitField);config.streamUsage=streamUsage;
                 config.authHeader=chat::Utf8(authHeader);config.modelsUrl=chat::Utf8(modelsUrl);
@@ -1148,7 +1248,8 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 const bool accessChanged=!(config.toolAccess==state->toolAccess);
                 if(accessChanged||providerChanged||state->selected==105)chat::SaveConfig(configDirectory,config);
                 if(accessChanged&&busy)StopAgent();
-                if(mcpText!=state->mcpText||state->selected==106)chat::SaveMcpConfig(configDirectory,mcp);
+                auto mcpState=reinterpret_cast<McpEditorState*>(GetWindowLongPtrW(state->mcp,DWLP_USER));
+                if(mcpText!=state->mcpText||mcpState->environmentChanged||state->selected==106)chat::SaveMcpConfig(configDirectory,mcp);
                 EndDialog(window,IDOK);
             }catch(const std::exception& error){ShowModalMessage(window,chat::Wide(error.what()).c_str(),L"Could not save settings",MB_OK|MB_ICONERROR);}
             return TRUE;
