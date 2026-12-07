@@ -1,5 +1,6 @@
 #include "app/chat_worker.h"
 #include "common/text_encoding.h"
+#include "common/tool_format.h"
 #include "tools/computer_tool.h"
 #include <algorithm>
 #include <string_view>
@@ -61,10 +62,13 @@ void ChatWorker::Loop() {
                 Message observation{L"user",L"Active Watch mode task:\n"+job.watchGoal+L"\n\nCurrent desktop screenshot bounds: "+Wide(capture.output.dump())};
                 observation.attachments.push_back(std::move(capture.screenshot));
                 job.messages.push_back(std::move(observation));
-                delivery_(Result{job.generation,Reply{L"Watch mode \u00b7 Desktop screenshot captured",true},false,UpdateKind::Tool});
+                delivery_(Result{job.generation,Reply{ToolOutput(Wide(capture.output.dump())),true},false,UpdateKind::Diagnostic,{},false,L"Desktop screenshot captured"});
             }else if(!job.workspace.empty())config.systemPrompt+="\nCurrent chat workspace: "+Utf8(job.workspace.wstring())+". Use this folder for files created for this conversation. PowerShell and local MCP servers start in this folder.";
             auto result = RunAgent(config, std::move(job.messages), directory_, *job.cancel, endpoint_, [&](AgentUpdate update) {
-                if (!job.cancel->IsCancelled()&&(!watching||update.kind!=UpdateKind::Delta)) delivery_(Result{job.generation, Reply{std::move(update.text), true}, false, update.kind});
+                if (!job.cancel->IsCancelled()&&(!watching||update.kind!=UpdateKind::Delta)) {
+                    Reply progress{std::move(update.text),true};progress.metrics=std::move(update.metrics);
+                    delivery_(Result{job.generation,std::move(progress),false,update.kind,{},false,std::move(update.summary)});
+                }
             },job.workspace);
             reply = std::move(result.reply);history = std::move(result.history);
             if(watching&&history.size()>originalSize) {

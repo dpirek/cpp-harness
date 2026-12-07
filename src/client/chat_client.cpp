@@ -177,6 +177,7 @@ Reply ParseReply(unsigned status, const std::string& body) {
                 auto value=usage[name].get<uint64_t>();if(value<=1000000000000ULL){total=value;reports=1;}
             };
             count("prompt_tokens",reply.metrics.sentTokens,reply.metrics.sentReports);count("completion_tokens",reply.metrics.receivedTokens,reply.metrics.receivedReports);
+            count("total_tokens",reply.metrics.totalTokens,reply.metrics.totalReports);
         }
         return reply;
     } catch (...) { return {L"The AI service returned an invalid response. Please try again."}; }
@@ -447,7 +448,8 @@ Reply Complete(const Config& config, const std::vector<Message>& messages, const
     catch (const std::runtime_error& error) { return {Wide(error.what())}; }
     catch (...) { return {L"Unable to complete the AI request. Please try again."}; }
     };
-    auto reply=complete();reply.metrics.calls=1;reply.metrics.llmMs=GetTickCount64()-started;return reply;
+    auto reply=complete();reply.metrics.calls=1;reply.metrics.llmMs=GetTickCount64()-started;
+    reply.metrics.FillTotalFromComponents();return reply;
 }
 }
 

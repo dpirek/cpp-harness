@@ -25,6 +25,7 @@ struct Config {
     int maxModelTurns = 8;
     int maxToolCalls = 16;
     int watchIntervalSeconds = 15;
+    bool keepAwake = false;
     bool watchMode = false; // Runtime mode, never persisted.
     ToolAccess toolAccess;
     std::vector<std::string> extraTools; // Runtime tool definitions; never persisted.

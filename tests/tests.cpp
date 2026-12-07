@@ -156,9 +156,11 @@ int main(int argc,char** argv) {
         auto legacyLimits=LoadConfig(directory);Check(legacyLimits.maxModelTurns==8&&legacyLimits.maxToolCalls==16&&legacyLimits.systemPrompt==DefaultSystemPrompt(),"Older saved settings retain default run limits");
         auto azure=saved;azure.authHeader="api-key";azure.tokenLimitField="max_completion_tokens";azure.streamUsage=false;azure.modelsUrl="http://localhost:8080/custom/catalog?api-version=example";
         azure.toolAccess={false,true,false};
+        azure.keepAwake=true;
         SaveConfig(directory,azure);auto azureRestored=LoadConfig(directory);
         Check(azureRestored.authHeader=="api-key"&&azureRestored.modelsUrl==azure.modelsUrl&&azureRestored.tokenLimitField=="max_completion_tokens"&&!azureRestored.streamUsage,"Provider auth and exact models URL persist");
         Check(azureRestored.toolAccess==azure.toolAccess,"Tool access switches persist independently");
+        Check(azureRestored.keepAwake,"Keep awake setting persists");
         SaveConfig(directory,saved);
         auto azureEndpoint=InferenceEndpoint("https://resource.openai.azure.com/openai/deployments/my-deployment/chat/completions?api-version=example");
         Check(azureEndpoint.path==L"/openai/deployments/my-deployment/chat/completions?api-version=example","Azure deployment path and API version remain intact");
@@ -302,9 +304,14 @@ int main(int argc,char** argv) {
             auto multiTools=multipleClient.Definitions();
             Check(multiTools.size()==2&&Json::parse(multiTools[0])["function"]["name"]!=Json::parse(multiTools[1])["function"]["name"],"MCP namespacing avoids collisions and failed servers do not block healthy servers");
             auto agentEndpoint=endpoint;agentEndpoint.path=L"/agent-mcp";
-            auto loop=RunAgent(config,{{L"user",L"Use the MCP echo tool"}},mcpDirectory,mcpCancel,agentEndpoint);
+            std::vector<std::wstring> stepTotals;
+            auto loop=RunAgent(config,{{L"user",L"Use the MCP echo tool"}},mcpDirectory,mcpCancel,agentEndpoint,[&](AgentUpdate update){
+                if(update.kind==UpdateKind::ModelEnd)stepTotals.push_back(TotalTokens(update.metrics));
+                if(update.kind==UpdateKind::Tool)stepTotals.push_back(update.summary.substr(update.summary.rfind(L" \u00b7 ")+3));
+            });
             Check(loop.reply.ok&&loop.reply.text==L"MCP completed","Agent discovers advertises invokes MCP tools and sends matching result IDs");
             Check(loop.reply.metrics.calls==2&&loop.reply.metrics.sentTokens==240&&loop.reply.metrics.receivedTokens==60&&loop.reply.metrics.sentReports==2&&loop.reply.metrics.receivedReports==2&&loop.reply.metrics.elapsedMs>=loop.reply.metrics.llmMs,"Agent sums provider token usage and measures total versus LLM time across tool rounds");
+            Check(stepTotals==std::vector<std::wstring>{L"150 tokens",L"0 tokens",L"150 tokens"}&&TotalTokens(loop.reply.metrics)==L"300 tokens","Step rows expose individual model and tool usage, with an aggregate prompt total");
             std::wstring formattedTools;agentEndpoint.path=L"/agent-formats";
             auto formatted=RunAgent(config,{{L"user",L"Get structured output"}},mcpDirectory,mcpCancel,agentEndpoint,[&](AgentUpdate update){if(update.kind==UpdateKind::Tool)formattedTools+=update.text+L"\n";});
             Check(formatted.reply.ok&&formatted.reply.text==L"Formats complete"&&formattedTools.find(L"```json")!=formattedTools.npos&&formattedTools.find(L"```xml")!=formattedTools.npos&&formattedTools.find(L"\"kind\": \"mcp\"")!=formattedTools.npos,"PowerShell JSON MCP XML and structured MCP JSON are formatted without changing protocol tool results");

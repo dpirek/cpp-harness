@@ -43,6 +43,7 @@ void StreamDecoder::Event() {
             total=value;reports=1;
         };
         count("prompt_tokens",metrics_.sentTokens,metrics_.sentReports);count("completion_tokens",metrics_.receivedTokens,metrics_.receivedReports);
+        count("total_tokens",metrics_.totalTokens,metrics_.totalReports);
         if(!json.contains("choices"))return;
     }
     if (!json.contains("choices") || !json["choices"].is_array()) throw std::runtime_error("The AI service returned an invalid stream. Please try again.");

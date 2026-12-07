@@ -9,9 +9,18 @@ struct CallMetrics {
     uint64_t sentTokens=0,receivedTokens=0,llmMs=0,elapsedMs=0;
     unsigned calls=0,sentReports=0,receivedReports=0;
     std::wstring model;
+    uint64_t totalTokens=0;
+    unsigned totalReports=0,partialReports=0;
     void Add(const CallMetrics& other) {
         calls+=other.calls;sentTokens+=other.sentTokens;receivedTokens+=other.receivedTokens;
         sentReports+=other.sentReports;receivedReports+=other.receivedReports;llmMs+=other.llmMs;
+        totalTokens+=other.totalTokens;totalReports+=other.totalReports;partialReports+=other.partialReports;
+    }
+    void FillTotalFromComponents() {
+        if(totalReports)return;
+        totalTokens=sentTokens+receivedTokens;
+        if(sentReports&&receivedReports)totalReports=1;
+        else if(sentReports||receivedReports)partialReports=1;
     }
 };
 inline std::wstring MetricSeconds(uint64_t milliseconds) {
@@ -24,6 +33,10 @@ inline std::wstring MetricTokens(uint64_t count,unsigned reports,unsigned calls)
     value+=L" tokens";
     if(reports<calls)value+=L" ("+std::to_wstring(reports)+L"/"+std::to_wstring(calls)+L" calls reported)";
     return value;
+}
+inline std::wstring TotalTokens(const CallMetrics& metrics) {
+    if(!(metrics.totalReports||metrics.partialReports))return L"tokens not reported";
+    return MetricTokens(metrics.totalTokens,1,1)+(metrics.totalReports<metrics.calls?L" reported":L"");
 }
 inline std::wstring CallActivity(const CallMetrics& metrics,const std::wstring& state) {
     return (metrics.calls==1?L"LLM call":L"LLM calls")+std::wstring(L" \u00b7 ")+std::to_wstring(metrics.calls)+L" \u00b7 "+state+

@@ -16,6 +16,8 @@ struct Message {
     std::string toolCallId;
     std::wstring activity; // Local UI status; never serialized into API history.
     std::vector<Attachment> attachments;
+    std::wstring stepSummary;
+    bool stepExpanded=false;
 };
 struct Reply { std::wstring text; bool ok = false; bool cancelled = false; std::vector<ToolCall> toolCalls; CallMetrics metrics; };
 using OnDelta = std::function<void(const std::wstring&)>;

@@ -207,6 +207,8 @@ To monitor a desktop task, enable **Watch mode** in the sidebar, send the task i
 
 Use **Settings → Tool Access** to enable or disable PowerShell, Computer, and MCP tools for the model. Watch mode requires Computer access. The MCP switch applies to all configured servers, and the MCP tab controls individual servers.
 
-Window position, restored size, and maximized state are saved on close in `window-state.json` beside the other settings. Startup restores the saved bounds within an available monitor?s work area; minimized windows reopen normally (or maximized if that was their prior state). The taskbar icon uses a transparent background.
+Under **Settings → Computer Control**, turn on **Keep awake** and save to move the pointer one pixel after each 20 seconds of mouse inactivity while the app is running.
+
+The app saves window position, restored size, maximized state, the sidebar preference, and the last viewed Settings tab in `window-state.json` beside the other settings. Startup restores the window within an available monitor’s work area. A window closed while minimized reopens normally, or maximized if that was its prior state. The taskbar icon uses a transparent background.
 
 The prompt supports mouse selection and a right-click editing menu, plus Ctrl+A/C/X/V/Z for select all, copy, cut, paste, and undo. Up recalls earlier sent prompts in the current chat; Down moves forward and restores the unsent draft after the newest prompt. Editing a recalled prompt starts a new draft. Shift+Up/Down and Ctrl+Up/Down retain normal text selection/navigation.

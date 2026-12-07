@@ -29,6 +29,13 @@ std::string ComputerDefinition() {
 namespace {
 void Require(bool value,const char* error){if(!value)throw std::runtime_error(error);}
 void Send(INPUT input) { Require(SendInput(1,&input,sizeof(input))==1,"Windows rejected input (the target may be elevated or on a secure desktop)."); }
+INPUT PointerMove(POINT point,int x,int y,int width,int height) {
+    INPUT input{};input.type=INPUT_MOUSE;
+    input.mi.dx=static_cast<LONG>((static_cast<long long>(point.x-x)*65536+32768)/width);
+    input.mi.dy=static_cast<LONG>((static_cast<long long>(point.y-y)*65536+32768)/height);
+    input.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
+    return input;
+}
 void Mouse(DWORD flags,DWORD data=0){INPUT i{};i.type=INPUT_MOUSE;i.mi.dwFlags=flags;i.mi.mouseData=data;Send(i);}
 void Key(WORD vk,bool up,bool unicode=false){INPUT i{};i.type=INPUT_KEYBOARD;i.ki.wVk=unicode?0:vk;i.ki.wScan=unicode?vk:0;i.ki.dwFlags=(up?KEYEVENTF_KEYUP:0)|(unicode?KEYEVENTF_UNICODE:0);if(!unicode&&(vk==VK_LWIN||vk==VK_DELETE||(vk>=VK_PRIOR&&vk<=VK_DOWN)))i.ki.dwFlags|=KEYEVENTF_EXTENDEDKEY;Send(i);}
 WORD KeyCode(std::string name) {
@@ -65,6 +72,23 @@ Attachment Capture(int x,int y,int w,int h) {
     DeleteObject(bitmap);DeleteDC(memory);ReleaseDC(nullptr,screen);Gdiplus::GdiplusShutdown(token);return result;
 }
 }
+void NudgeIdlePointer(POINT origin,LONG& direction) {
+    for(int button:{VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2})if(GetAsyncKeyState(button)&0x8000)return;
+    RECT clip{};
+    if(!GetClipCursor(&clip))return;
+    auto monitor=MonitorFromPoint(origin,MONITOR_DEFAULTTONULL);
+    if(!monitor)return;
+    auto currentMonitor=[&](POINT point){return PtInRect(&clip,point)&&MonitorFromPoint(point,MONITOR_DEFAULTTONULL)==monitor;};
+    POINT target{origin.x+direction,origin.y};
+    if(!currentMonitor(target))target.x=origin.x-direction;
+    if(!currentMonitor(target))return;
+    POINT current{};
+    if(!GetCursorPos(&current)||current.x!=origin.x||current.y!=origin.y)return;
+    int width=GetSystemMetrics(SM_CXVIRTUALSCREEN),height=GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if(width<=0||height<=0)return;
+    auto input=PointerMove(target,GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),width,height);
+    if(SendInput(1,&input,sizeof(input))==1)direction=origin.x-target.x;
+}
 ComputerResult RunComputer(const Json& args,const Cancellation& cancel,bool smoothPointer) {
     ComputerResult result;
     auto previous=SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -80,12 +104,7 @@ ComputerResult RunComputer(const Json& args,const Cancellation& cancel,bool smoo
         int x=GetSystemMetrics(SM_XVIRTUALSCREEN),y=GetSystemMetrics(SM_YVIRTUALSCREEN),w=GetSystemMetrics(SM_CXVIRTUALSCREEN),h=GetSystemMetrics(SM_CYVIRTUALSCREEN);
         auto point=[&](const char* a,const char* b){Require(args.contains(a)&&args.contains(b),"Coordinates are required.");int px=args.at(a).get<int>(),py=args.at(b).get<int>();Require(px>=x&&py>=y&&px<x+w&&py<y+h,"Coordinates are outside the desktop.");return POINT{px,py};};
         auto pause=[&](DWORD ms){Require(WaitForSingleObject(cancel.Event(),ms)==WAIT_TIMEOUT,"Computer action cancelled.");};
-        auto moveTo=[&](POINT p){
-            INPUT input{};input.type=INPUT_MOUSE;
-            input.mi.dx=static_cast<LONG>((static_cast<long long>(p.x-x)*65536+32768)/w);
-            input.mi.dy=static_cast<LONG>((static_cast<long long>(p.y-y)*65536+32768)/h);
-            input.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;Send(input);
-        };
+        auto moveTo=[&](POINT p){Send(PointerMove(p,x,y,w,h));};
         auto move=[&](POINT target){
             POINT origin{};Require(GetCursorPos(&origin)!=0,"Could not read the pointer position.");
             double dx=static_cast<double>(target.x-origin.x),dy=static_cast<double>(target.y-origin.y);

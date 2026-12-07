@@ -15,6 +15,7 @@ struct Result {
     UpdateKind kind = UpdateKind::Delta;
     std::vector<Message> history;
     bool watchComplete = false;
+    std::wstring stepSummary;
 };
 class ChatWorker {
 public:

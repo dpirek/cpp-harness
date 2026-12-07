@@ -41,6 +41,7 @@ inline nlohmann::json HistoryMessages(const std::vector<Message>& messages) {
     for(const auto& message:messages) {
         nlohmann::json item={{"role",Utf8(message.role==L"streaming"?L"partial":message.role)},{"text",Utf8(message.text)},{"activity",Utf8(message.activity)},{"tool_call_id",message.toolCallId}};
         item["tool_calls"]=nlohmann::json::array();
+        if(!message.stepSummary.empty())item["step_summary"]=Utf8(message.stepSummary);
         for(const auto& call:message.toolCalls)item["tool_calls"].push_back({{"id",call.id},{"name",call.name},{"arguments",call.arguments}});
         item["attachments"]=nlohmann::json::array();
         for(const auto& a:message.attachments)item["attachments"].push_back({{"name",Utf8(a.name)},{"mime",a.mime},{"data",a.data},{"bytes",a.bytes}});
@@ -56,6 +57,7 @@ inline std::vector<Message> ReadHistoryMessages(const nlohmann::json& items,bool
         bool apiRole=message.role==L"user"||message.role==L"assistant"||message.role==L"tool";
         if(!apiRole&&(context||(message.role!=L"partial"&&message.role!=L"error"&&message.role!=L"tool_display")))throw std::runtime_error("Invalid history role.");
         message.activity=Wide(item.value("activity",std::string{}));message.toolCallId=item.value("tool_call_id",std::string{});
+        message.stepSummary=Wide(item.value("step_summary",std::string{}));
         for(const auto& call:item.at("tool_calls"))message.toolCalls.push_back({call.at("id").get<std::string>(),call.at("name").get<std::string>(),call.at("arguments").get<std::string>()});
         for(const auto& a:item.at("attachments"))message.attachments.push_back({Wide(a.at("name").get<std::string>()),a.at("mime").get<std::string>(),a.at("data").get<std::string>(),a.at("bytes").get<size_t>()});
         result.push_back(std::move(message));

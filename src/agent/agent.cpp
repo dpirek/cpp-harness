@@ -42,18 +42,25 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
     AgentResult result;int totalTools=0;
     CallMetrics metrics;metrics.model=Wide(config.model);auto started=GetTickCount64();
     auto key=Wide(config.key);
-    auto emit=[&](UpdateKind kind,std::wstring text){if(onUpdate&&!cancel.IsCancelled()){Redact(text,key);onUpdate({kind,std::move(text)});}};
+    auto emit=[&](UpdateKind kind,std::wstring text,std::wstring summary={},CallMetrics usage={}){
+        if(onUpdate&&!cancel.IsCancelled()){
+            Redact(text,key);Redact(summary,key);
+            onUpdate({kind,std::move(text),std::move(summary),std::move(usage)});
+        }
+    };
     auto status=[&](const std::wstring& state){auto current=metrics;current.elapsedMs=GetTickCount64()-started;emit(UpdateKind::Status,CallActivity(current,state));};
     std::unique_ptr<McpClient> mcp;
     Config requestConfig=config;
     const auto& workingDirectory=workspace.empty()?directory:workspace;
     if(!config.watchMode&&config.toolAccess.mcp)try {
-        mcp=std::make_unique<McpClient>(LoadMcpConfig(directory),workingDirectory,cancel,[&](const std::wstring& text){emit(UpdateKind::Tool,text);});
+        mcp=std::make_unique<McpClient>(LoadMcpConfig(directory),workingDirectory,cancel,[&](const std::wstring& text){emit(UpdateKind::Diagnostic,text);});
         requestConfig.extraTools=mcp->Definitions();
-    }catch(const std::exception& error){emit(UpdateKind::Tool,Wide(error.what()));}
+    }catch(const std::exception& error){emit(UpdateKind::Diagnostic,Wide(error.what()),L"MCP setup failed");}
     for(int round=0;config.watchMode||round<config.maxModelTurns;++round) {
         if(cancel.IsCancelled()){result.reply.cancelled=true;break;}
         bool lastTurn=!config.watchMode&&round==config.maxModelTurns-1;
+        auto modelLabel=L"LLM call "+std::to_wstring(round+1);
+        emit(UpdateKind::StepStart,L"Model: "+metrics.model,modelLabel+L" \u00b7 Waiting for response \u00b7 tokens pending");
         auto active=metrics;++active.calls;active.elapsedMs=GetTickCount64()-started;emit(UpdateKind::Status,CallActivity(active,L"Waiting for response"));
         bool firstDelta=true;auto callStarted=GetTickCount64();
         auto reply=Complete(requestConfig,history,cancel,endpoint,[&](const std::wstring& delta){
@@ -62,6 +69,12 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
         });
         metrics.Add(reply.metrics);status(reply.ok?L"Response received":L"Failed");
         Redact(reply.text,key);
+        reply.metrics.model=metrics.model;
+        reply.metrics.elapsedMs=GetTickCount64()-callStarted;
+        std::wstring modelOutcome=reply.ok?L"Complete":L"Failed";
+        auto detail=CallActivity(reply.metrics,modelOutcome);
+        if(!reply.ok)detail+=L"\n\n"+reply.text;
+        emit(UpdateKind::ModelEnd,std::move(detail),modelLabel+L" \u00b7 "+modelOutcome+L" \u00b7 "+TotalTokens(reply.metrics),reply.metrics);
         if(!reply.ok){result.reply=std::move(reply);break;}
         Message assistant{L"assistant",reply.text};assistant.toolCalls=reply.toolCalls;
         history.push_back(std::move(assistant));
@@ -72,43 +85,39 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
         for(auto& call:reply.toolCalls) {
             if(cancel.IsCancelled()){result.reply.cancelled=true;break;}
             nlohmann::json output;
+            std::wstring label=call.name=="powershell"?L"PowerShell":call.name=="computer"?L"Computer":L"Tool \u00b7 "+Wide(call.name);
+            if(mcp&&mcp->HasTool(call.name))label=L"MCP \u00b7 "+Wide(mcp->Label(call.name));
+            emit(UpdateKind::StepStart,L"Arguments\n\n"+ToolOutput(Wide(call.arguments)),label+L" \u00b7 Running \u00b7 0 tokens");
+            std::wstring display,outcome;
             const bool canRun=!lastTurn&&totalTools<config.maxToolCalls;
             if(config.watchMode&&canRun)++totalTools;
             if(!canRun) {
                 output={{"error",config.watchMode?"This action was deferred to the next Watch cycle.":"Agent step limit reached; this command was not run."}};
             } else if(config.watchMode&&call.name!="computer") {
                 output={{"error","Watch mode only supports the computer tool."}};
-                emit(UpdateKind::Tool,L"Tool rejected \u00b7 "+Wide(call.name));
             } else if((call.name=="computer"&&!config.toolAccess.computer)||(call.name=="powershell"&&!config.toolAccess.powershell)||
                 (!config.toolAccess.mcp&&call.name.rfind("mcp_",0)==0)) {
                 ++totalTools;
                 output={{"error","This tool is disabled in Settings > Tool Access."}};
-                emit(UpdateKind::Tool,L"Tool disabled \u00b7 "+Wide(call.name));
             } else if(mcp&&mcp->HasTool(call.name)) {
                 auto args=nlohmann::json::parse(call.arguments,nullptr,false);
                 if(!args.is_object())output={{"error","MCP tool arguments must be a JSON object."}};
                 else {
-                    auto label=Wide(mcp->Label(call.name));
-                    ++totalTools;status(L"MCP running \u00b7 "+label);
-                    emit(UpdateKind::Tool,L"MCP \u00b7 "+label);
+                    ++totalTools;status(label+L" running");
                     output=mcp->Call(call.name,args);
                     if(cancel.IsCancelled()){result.reply.cancelled=true;break;}
                     auto text=Wide(output.dump());Redact(text,key);output=nlohmann::json::parse(Utf8(text));
-                    auto display=McpDisplay(output);
-                    emit(UpdateKind::Tool,display.substr(0,4000)+(display.size()>4000?L"\n[output truncated]":L""));
+                    display=McpDisplay(output);
                 }
             } else if(call.name=="computer") {
                 if(!config.watchMode)++totalTools;
                 auto args=nlohmann::json::parse(call.arguments,nullptr,false);
                 status(L"Computer running");
-                emit(UpdateKind::Tool,L"Computer action\n"+ToolOutput(Wide(args.is_discarded()?call.arguments:args.dump())));
                 auto computer=RunComputer(args,cancel);
                 output=std::move(computer.output);
                 if(!computer.screenshot.data.empty())screenshots.push_back(std::move(computer.screenshot));
-                emit(UpdateKind::Tool,ToolOutput(Wide(output.dump())));
             } else if(call.name!="powershell") {
                 output={{"error","Unknown tool. Use one of the tools listed in this request."}};
-                emit(UpdateKind::Tool,L"Tool rejected \u00b7 "+Wide(call.name));
             } else {
                 auto args=nlohmann::json::parse(call.arguments,nullptr,false);
                 bool valid=args.is_object()&&args.contains("command")&&args["command"].is_string();
@@ -117,22 +126,24 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
                 int timeout=valid?args.value("timeout_seconds",30):0;
                 if(!valid||timeout<1||timeout>120) {
                     output={{"error","Invalid arguments: command must be a string and timeout_seconds an integer from 1 to 120."}};
-                    emit(UpdateKind::Tool,L"PowerShell \u00b7 Invalid arguments; command not run");
                 } else {
                     ++totalTools;
                     auto command=Wide(args["command"].get<std::string>());
                     status(L"PowerShell running \u00b7 Command "+std::to_wstring(totalTools));
-                    emit(UpdateKind::Tool,L"```powershell\n"+command+L"\n```");
                     auto tool=RunPowerShell(command,workingDirectory,cancel,static_cast<unsigned>(timeout));
                     if(tool.cancelled){result.reply.cancelled=true;break;}
                     Redact(tool.output,key);
                     output={{"output",Utf8(tool.output)},{"exit_code",tool.exitCode},{"timed_out",tool.timedOut},{"truncated",tool.truncated}};
-                    auto display=tool.output.substr(0,4000);
-                    if(tool.output.size()>4000||tool.truncated)display+=L"\n[output truncated]";
+                    display=tool.output;
+                    if(tool.truncated)display+=L"\n[output truncated]";
                     if(display.empty())display=L"(no output)";
-                    emit(UpdateKind::Tool,(tool.timedOut?L"PowerShell \u00b7 Timed out":L"PowerShell \u00b7 Exit "+std::to_wstring(tool.exitCode))+L"\n"+ToolOutput(display));
+                    display=ToolOutput(display);
+                    outcome=tool.timedOut?L"Timed out":L"Exit "+std::to_wstring(tool.exitCode);
                 }
             }
+            if(display.empty())display=ToolOutput(Wide(output.dump()));
+            if(outcome.empty())outcome=output.contains("error")||(output.contains("isError")&&output["isError"]==true)?L"Failed":L"Complete";
+            emit(UpdateKind::Tool,L"Result\n\n"+display,label+L" \u00b7 "+outcome+L" \u00b7 0 tokens");
             Message toolMessage{L"tool",Wide(output.dump())};toolMessage.toolCallId=call.id;
             history.push_back(std::move(toolMessage));
         }
