@@ -71,10 +71,10 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
         Redact(reply.text,key);
         reply.metrics.model=metrics.model;
         reply.metrics.elapsedMs=GetTickCount64()-callStarted;
-        std::wstring modelOutcome=reply.ok?L"Complete":L"Failed";
+        std::wstring modelOutcome=reply.ok?L"":L"Failed";
         auto detail=CallActivity(reply.metrics,modelOutcome);
         if(!reply.ok)detail+=L"\n\n"+reply.text;
-        emit(UpdateKind::ModelEnd,std::move(detail),modelLabel+L" \u00b7 "+modelOutcome+L" \u00b7 "+TotalTokens(reply.metrics),reply.metrics);
+        emit(UpdateKind::ModelEnd,std::move(detail),modelLabel+(reply.ok?L"":L" \u00b7 Failed")+L" \u00b7 "+TotalTokens(reply.metrics),reply.metrics);
         if(!reply.ok){result.reply=std::move(reply);break;}
         Message assistant{L"assistant",reply.text};assistant.toolCalls=reply.toolCalls;
         history.push_back(std::move(assistant));
@@ -142,8 +142,8 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
                 }
             }
             if(display.empty())display=ToolOutput(Wide(output.dump()));
-            if(outcome.empty())outcome=output.contains("error")||(output.contains("isError")&&output["isError"]==true)?L"Failed":L"Complete";
-            emit(UpdateKind::Tool,L"Result\n\n"+display,label+L" \u00b7 "+outcome+L" \u00b7 0 tokens");
+            if(outcome.empty()&&(output.contains("error")||(output.contains("isError")&&output["isError"]==true)))outcome=L"Failed";
+            emit(UpdateKind::Tool,L"Result\n\n"+display,label+(outcome.empty()?L"":L" \u00b7 "+outcome)+L" \u00b7 0 tokens");
             Message toolMessage{L"tool",Wide(output.dump())};toolMessage.toolCallId=call.id;
             history.push_back(std::move(toolMessage));
         }

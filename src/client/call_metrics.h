@@ -39,7 +39,7 @@ inline std::wstring TotalTokens(const CallMetrics& metrics) {
     return MetricTokens(metrics.totalTokens,1,1)+(metrics.totalReports<metrics.calls?L" reported":L"");
 }
 inline std::wstring CallActivity(const CallMetrics& metrics,const std::wstring& state) {
-    return (metrics.calls==1?L"LLM call":L"LLM calls")+std::wstring(L" \u00b7 ")+std::to_wstring(metrics.calls)+L" \u00b7 "+state+
+    return (metrics.calls==1?L"LLM call":L"LLM calls")+std::wstring(L" \u00b7 ")+std::to_wstring(metrics.calls)+(state.empty()?L"":L" \u00b7 "+state)+
         (metrics.model.empty()?L"":L"\nModel: "+metrics.model)+
         L"\nSent: "+MetricTokens(metrics.sentTokens,metrics.sentReports,metrics.calls)+L" \u00b7 Received: "+MetricTokens(metrics.receivedTokens,metrics.receivedReports,metrics.calls)+
         L"\nTime: "+MetricSeconds(metrics.llmMs)+L" LLM \u00b7 "+MetricSeconds(metrics.elapsedMs)+L" total";
