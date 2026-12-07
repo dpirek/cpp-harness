@@ -27,7 +27,7 @@ if errorlevel 1 exit /b %errorlevel%
 if /i "%~1"=="test" goto test
 rc /nologo /I . /fo build\icons.res resources\icons.rc
 if errorlevel 1 exit /b %errorlevel%
-cl %CPP_FLAGS% src\app\main.cpp %COMMON_SOURCES% /Fo:build\ /Fe:build\chat.exe /link build\icons.res build\md4c.obj build\entity.obj /SUBSYSTEM:WINDOWS /INCREMENTAL:NO /MANIFEST:EMBED /MANIFESTUAC:"level='asInvoker' uiAccess='false'" user32.lib gdi32.lib winhttp.lib dwmapi.lib
+cl %CPP_FLAGS% src\app\main.cpp src\ui\terminal.cpp %COMMON_SOURCES% /Fo:build\ /Fe:build\chat.exe /link build\icons.res build\md4c.obj build\entity.obj /SUBSYSTEM:WINDOWS /INCREMENTAL:NO /MANIFEST:EMBED /MANIFESTUAC:"level='asInvoker' uiAccess='false'" user32.lib gdi32.lib winhttp.lib dwmapi.lib
 exit /b %errorlevel%
 
 :test

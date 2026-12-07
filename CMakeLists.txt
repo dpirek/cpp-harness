@@ -38,7 +38,7 @@ target_link_libraries(harness_core PRIVATE md4c winhttp crypt32 user32 gdi32 gdi
 get_target_property(core_sources harness_core SOURCES)
 source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${core_sources})
 
-add_executable(chat WIN32 src/app/main.cpp resources/icons.rc)
+add_executable(chat WIN32 src/app/main.cpp src/ui/terminal.cpp src/ui/terminal.h resources/icons.rc)
 # RC resource filenames resolve against this directory, independent of build cwd.
 target_include_directories(chat PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(chat PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/EHsc>")
