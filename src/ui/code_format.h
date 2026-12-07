@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace chat {
@@ -46,6 +47,18 @@ inline std::vector<CodeColor> Highlight(const std::wstring& text,const std::wstr
     bool xml=language==L"xml"||language==L"html";
     bool ps=language==L"powershell"||language==L"ps"||language==L"ps1"||language==L"pwsh";
     bool json=language==L"json"||language==L"jsonc";
+    bool python=language==L"python"||language==L"py";
+    bool shell=language==L"sh"||language==L"bash"||language==L"zsh";
+    bool cstyle=language==L"c"||language==L"cpp"||language==L"c++"||language==L"cs"||
+        language==L"js"||language==L"javascript"||language==L"ts"||language==L"typescript"||
+        language==L"java"||language==L"go"||language==L"rust"||language==L"css";
+    constexpr std::wstring_view keywords=
+        L" if else elif elseif for foreach while do switch case default break continue return yield "
+        L" bool char double float int long short signed unsigned void auto const constexpr static public private protected "
+        L" class struct enum interface namespace using template typename typedef union extends implements import export include "
+        L" new delete let var function def lambda async await try catch except throw raise finally with as in is match "
+        L" true false null nullptr undefined True False None and or not pass from global nonlocal package func fn pub mut "
+        L" then fi done esac echo sizeof static_cast reinterpret_cast dynamic_cast ";
     bool tag=false;
     auto mark=[&](size_t begin,size_t end,CodeColor color){std::fill(colors.begin()+begin,colors.begin()+end,color);};
     for(size_t i=0;i<text.size();) {
@@ -74,6 +87,27 @@ inline std::vector<CodeColor> Highlight(const std::wstring& text,const std::wstr
             ++i;if(i<text.size()&&text[i]==L'{'){auto end=text.find(L'}',i);i=end==text.npos?text.size():end+1;}
             else while(i<text.size()&&(iswalnum(text[i])||text[i]==L'_'||text[i]==L':'))++i;
             mark(start,i,CodeColor::Variable);
+        } else if((cstyle||language==L"jsonc")&&text.compare(i,2,L"//")==0) {
+            i=text.find(L'\n',i);if(i==text.npos)i=text.size();
+            mark(start,i,CodeColor::Comment);
+        } else if((cstyle||language==L"jsonc")&&text.compare(i,2,L"/*")==0) {
+            auto end=text.find(L"*/",i+2);i=end==text.npos?text.size():end+2;
+            mark(start,i,CodeColor::Comment);
+        } else if((python||shell)&&text[i]==L'#') {
+            i=text.find(L'\n',i);if(i==text.npos)i=text.size();
+            mark(start,i,CodeColor::Comment);
+        } else if((cstyle||python||shell)&&(text[i]==L'"'||text[i]==L'\''||text[i]==L'`')) {
+            auto quote=text[i++];
+            while(i<text.size()) {
+                if(text[i]==L'\\'){i=(std::min)(text.size(),i+2);continue;}
+                if(text[i++]==quote)break;
+            }
+            mark(start,i,CodeColor::String);
+        } else if((cstyle||python||shell)&&(iswalnum(text[i])||text[i]==L'_')) {
+            const bool number=iswdigit(text[i])!=0;
+            while(i<text.size()&&(iswalnum(text[i])||text[i]==L'_'||(number&&text[i]==L'.')))++i;
+            if(number)mark(start,i,CodeColor::Number);
+            else if(keywords.find(L" "+text.substr(start,i-start)+L" ")!=keywords.npos)mark(start,i,CodeColor::Keyword);
         } else if(ps&&(iswalnum(text[i])||text[i]==L'-')) {
             while(i<text.size()&&(iswalnum(text[i])||text[i]==L'-'||text[i]==L'_'))++i;
             auto word=text.substr(start,i-start),lower=word;

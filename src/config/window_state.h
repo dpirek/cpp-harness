@@ -10,6 +10,7 @@
 namespace chat {
 struct WorkspaceView {
     bool visible=false;
+    int width=252;
     std::filesystem::path root;
     std::set<std::filesystem::path> expanded;
 };
@@ -43,6 +44,9 @@ inline std::optional<WindowState> LoadWindowState(const std::filesystem::path& d
         if(workspace!=json.end()&&workspace->is_object()) {
             const auto visible=workspace->find("visible");
             if(visible!=workspace->end()&&visible->is_boolean())state.workspace.visible=visible->get<bool>();
+            const auto width=workspace->find("width");
+            if(width!=workspace->end()&&width->is_number_integer()&&*width>=180&&*width<=640)
+                state.workspace.width=width->get<int>();
             const auto root=workspace->find("root");
             if(root!=workspace->end()&&root->is_string())
                 state.workspace.root=std::filesystem::u8path(root->get<std::string>());
@@ -73,7 +77,7 @@ inline void SaveWindowState(const std::filesystem::path& directory,HWND window,b
         {"sidebar_expanded",sidebarExpanded},{"settings_tab",settingsTab}};
     auto expanded=nlohmann::json::array();
     for(const auto& path:workspace.expanded)expanded.push_back(path.u8string());
-    json["workspace_view"]={{"visible",workspace.visible},{"root",workspace.root.u8string()},{"expanded",std::move(expanded)}};
+    json["workspace_view"]={{"visible",workspace.visible},{"width",workspace.width},{"root",workspace.root.u8string()},{"expanded",std::move(expanded)}};
     auto temporary=directory/L"window-state.json.tmp",destination=directory/L"window-state.json";
     {std::ofstream file(temporary,std::ios::binary|std::ios::trunc);file<<json.dump(2);file.flush();if(!file)throw std::runtime_error("Could not save window position.");}
     if(!MoveFileExW(temporary.c_str(),destination.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Could not replace window position settings.");

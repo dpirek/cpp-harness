@@ -4,10 +4,12 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <commctrl.h>
+#include <richedit.h>
 #include <uxtheme.h>
 #pragma comment(lib,"uxtheme.lib")
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -19,8 +21,10 @@
 #include <wrl/client.h>
 #include "ui/markdown.h"
 #include "ui/chat_images.h"
+#include "ui/workspace_preview.h"
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"comctl32.lib")
+#pragma comment(linker,"/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #pragma comment(lib,"ole32.lib")
 #include "app/chat_worker.h"
 #include "ui/code_format.h"
@@ -42,7 +46,20 @@ constexpr COLORREF ModalHeader=RGB(44,44,44), ModalBody=RGB(40,40,40);
 constexpr COLORREF Ink=RGB(240,240,240), Muted=RGB(148,148,148), Border=RGB(48,48,48);
 constexpr int Header=48, Space=24, MaxPromptLines=6;
 HWND conversationScroll,historyList,workspaceButton,historyButton,watchButton;
-HWND workspaceTree,workspacePicker;
+HWND workspaceTree,workspacePicker,workspaceScroll,workspaceHorizontalScroll;
+HWND previewWindow,previewEdit,previewVerticalScroll,previewHorizontalScroll;
+HWND previewSave,previewSource;
+std::shared_ptr<chat::ChatImage> previewImage;
+bool previewActive=false;
+bool loadingPreviewText=false;
+std::wstring previewTitle;
+struct PreviewDocument {
+    std::filesystem::path path;
+    chat::WorkspaceText file;
+    std::wstring language;
+    bool markdown=false,source=false;
+};
+std::optional<PreviewDocument> previewDocument;
 HWND app,input,newButton,settingsButton,sidebarToggle,sendButton,clearAttachmentsButton,navTooltips,minButton,maxButton,closeButton;
 HFONT bodyFont,labelFont,smallFont,stepFont,codeFont,navIconFont,captionIconFont;
 HANDLE iconFontResource=nullptr;
@@ -69,7 +86,11 @@ std::wstring watchGoal;
 bool sidebarExpanded=true,sidebarWide=true;
 chat::WorkspaceView workspaceView;
 bool workspaceOnly=false;
-int workspaceRight=0,workspaceFolderIcon=0,workspaceFileIcon=0;
+bool resizingWorkspace=false;
+int workspaceDragOffset=0;
+int workspaceRight=0;
+constexpr int WorkspaceFolderIcon=0,WorkspaceFileIcon=1;
+HIMAGELIST workspaceIcons;
 std::filesystem::path workspaceTreeRoot;
 struct WorkspaceNode {std::filesystem::path path;bool loaded=false;};
 std::map<HTREEITEM,WorkspaceNode> workspaceNodes;
@@ -106,6 +127,11 @@ void StopAgent();
 void PromptActivity(const std::wstring& state);
 void StopWatch(bool log=true);
 void RefreshWorkspaceTree(bool reload=false);
+void UpdateWorkspaceScrollbar();
+void UpdatePreviewScrollbars();
+bool SavePreviewDocument();
+LRESULT CALLBACK PreviewEditProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
+constexpr wchar_t DarkScrollbarClass[]=L"ChatDarkScrollbar";
 void ConfigureKeepAwake(HWND window,bool enabled) {
     if(keepAwakeEnabled==enabled)return;
     keepAwakeEnabled=enabled;
@@ -239,15 +265,18 @@ int PromptLines(HDC dc,int width) {
     }while(paragraph<=value.size());
     return std::max(1,lines);
 }
+int MaxWorkspaceWidth(int clientWidth) {
+    return std::clamp(MulDiv(clientWidth,96,dpi)-72-268,180,640);
+}
 void Layout(bool promptOnly=false) {
     auto previousComposer=layout.composer;auto previousColumn=layout.column;
     GetClientRect(app,&layout.client);
     int width=layout.client.right,height=layout.client.bottom;
     if(width<=0||height<=0)return;
-    sidebarWide=!workspaceView.visible&&sidebarExpanded&&width>=Px(720);
+    sidebarWide=!previewActive&&!workspaceView.visible&&sidebarExpanded&&width>=Px(720);
     sideWidth=sidebarWide?Px(width<Px(1000)?228:260):Px(72);
     workspaceOnly=workspaceView.visible&&width<Px(520);
-    int workspaceWidth=std::clamp(width-sideWidth-Px(268),Px(180),Px(252));
+    int workspaceWidth=Px(std::min(workspaceView.width,MaxWorkspaceWidth(width)));
     workspaceRight=workspaceView.visible?(workspaceOnly?width:sideWidth+workspaceWidth):sideWidth;
     layout.sidebar={0,Px(Header),sideWidth,height};
     int contentLeft=workspaceOnly?sideWidth:workspaceRight;
@@ -269,25 +298,27 @@ void Layout(bool promptOnly=false) {
     layout.column={left,Px(Header),left+columnWidth,height-Px(Space)};
     layout.composer={left,height-Px(Space)-composerHeight,left+columnWidth,height-Px(Space)};
     layout.conversation={left,Px(Header),left+columnWidth,height};
-    if(promptOnly&&EqualRect(&previousComposer,&layout.composer)&&EqualRect(&previousColumn,&layout.column))return;
+    if(promptOnly&&!resizingWorkspace&&EqualRect(&previousComposer,&layout.composer)&&EqualRect(&previousColumn,&layout.column))return;
+    const UINT layoutFlags=SWP_NOZORDER|SWP_NOACTIVATE|(resizingWorkspace?SWP_NOCOPYBITS:0);
+    if(workspaceView.visible&&(!promptOnly||resizingWorkspace)) {
+        SetWindowPos(workspacePicker,nullptr,workspaceRight-Px(44),Px(Header+6),Px(36),Px(36),layoutFlags);
+        SetWindowPos(workspaceTree,nullptr,sideWidth+Px(4),Px(Header+48),workspaceRight-sideWidth-Px(8),
+            std::max(1,height-Px(Header+48)),layoutFlags);
+        if(!promptOnly)RefreshWorkspaceTree();
+    }
     if(!promptOnly) {
     // A 40 DIP icon button has 16 DIP clearance around its hover rectangle.
     int iconLeft=sidebarWide?sideWidth-Px(56):(sideWidth-Px(40))/2;
     MoveWindow(historyButton,0,Px(Header+72+56),Px(72),Px(56),TRUE);ShowWindow(historyButton,sidebarWide?SW_HIDE:SW_SHOW);
     MoveWindow(historyList,Px(12),Px(Header+72+56+60),std::max(1,sideWidth-Px(24)),std::max(1,height-Px(Header+72+56+60+176)),TRUE);
     ShowWindow(historyList,sidebarWide?SW_SHOW:SW_HIDE);
-    if(workspaceView.visible) {
-        MoveWindow(workspacePicker,workspaceRight-Px(44),Px(Header+6),Px(36),Px(36),TRUE);
-        MoveWindow(workspaceTree,sideWidth+Px(4),Px(Header+48),workspaceRight-sideWidth-Px(8),std::max(1,height-Px(Header+48)),TRUE);
-        SendMessageW(workspaceTree,WM_SETFONT,reinterpret_cast<WPARAM>(smallFont),FALSE);
-        TreeView_SetItemHeight(workspaceTree,Px(24));
-        RefreshWorkspaceTree();
-    }
-    ShowWindow(workspaceTree,workspaceView.visible?SW_SHOW:SW_HIDE);
-    ShowWindow(workspacePicker,workspaceView.visible?SW_SHOW:SW_HIDE);
-    ShowWindow(input,workspaceOnly?SW_HIDE:SW_SHOW);
-    ShowWindow(sendButton,workspaceOnly?SW_HIDE:SW_SHOW);
-    if(workspaceOnly)ShowWindow(conversationScroll,SW_HIDE);
+    const bool showTree=workspaceView.visible&&!(workspaceOnly&&previewActive);
+    ShowWindow(workspaceTree,showTree?SW_SHOW:SW_HIDE);
+    ShowWindow(workspacePicker,showTree?SW_SHOW:SW_HIDE);
+    ShowWindow(input,workspaceOnly||previewActive?SW_HIDE:SW_SHOW);
+    ShowWindow(sendButton,workspaceOnly||previewActive?SW_HIDE:SW_SHOW);
+    if(workspaceOnly||previewActive)ShowWindow(conversationScroll,SW_HIDE);
+    SetWindowTextW(historyButton,previewActive?L"Back to chat":L"Chat history");
     MoveWindow(workspaceButton,0,sidebarWide?height-Px(120):Px(Header+72+56*2),sideWidth,Px(56),TRUE);
     MoveWindow(watchButton,0,sidebarWide?height-Px(176):Px(Header+72+56*3),sideWidth,Px(56),TRUE);
     ShowWindow(workspaceButton,SW_SHOW);
@@ -296,12 +327,17 @@ void Layout(bool promptOnly=false) {
     MoveWindow(sidebarToggle,iconLeft,Px(Header+16),Px(40),Px(40),TRUE);
     SetWindowTextW(sidebarToggle,workspaceView.visible?L"Close workspace":sidebarWide?L"Collapse sidebar":L"Expand sidebar");
     }
-    MoveWindow(conversationScroll,layout.client.right-Px(18),layout.conversation.top,Px(16),std::max(1L,layout.conversation.bottom-layout.conversation.top),TRUE);
+    SetWindowPos(conversationScroll,nullptr,layout.client.right-Px(18),layout.conversation.top,Px(16),
+        std::max(1L,layout.conversation.bottom-layout.conversation.top),layoutFlags);
     int inputTop=layout.composer.top+attachmentHeight+(bodyHeight-inputHeight)/2;
     SetWindowPos(input,nullptr,left+Px(24),inputTop,inputWidth,inputHeight,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW);
-    MoveWindow(clearAttachmentsButton,layout.composer.right-Px(48),layout.composer.top+Px(8),Px(32),Px(32),TRUE);
-    ShowWindow(clearAttachmentsButton,pendingAttachments.empty()||workspaceOnly?SW_HIDE:SW_SHOW);
-    MoveWindow(sendButton,layout.composer.right-Px(48),layout.composer.bottom-Px(48),Px(32),Px(32),TRUE);
+    SetWindowPos(clearAttachmentsButton,nullptr,layout.composer.right-Px(48),layout.composer.top+Px(8),Px(32),Px(32),layoutFlags);
+    ShowWindow(clearAttachmentsButton,pendingAttachments.empty()||workspaceOnly||previewActive?SW_HIDE:SW_SHOW);
+    SetWindowPos(sendButton,nullptr,layout.composer.right-Px(48),layout.composer.bottom-Px(48),Px(32),Px(32),layoutFlags);
+    if(previewWindow) {
+        if(previewActive)SetWindowPos(previewWindow,nullptr,contentLeft,Px(Header),width-contentLeft,height-Px(Header),layoutFlags);
+        ShowWindow(previewWindow,previewActive?SW_SHOW:SW_HIDE);
+    }
     if(previousInput.right!=inputWidth||previousInput.bottom!=inputHeight) {
         RECT formatting{0,0,inputWidth,inputHeight};SendMessageW(input,EM_SETRECTNP,0,reinterpret_cast<LPARAM>(&formatting));
         SendMessageW(input,EM_SCROLLCARET,0,0);
@@ -320,7 +356,20 @@ void Layout(bool promptOnly=false) {
     if(std::wstring(previousCaption)!=caption)SetWindowTextW(maxButton,caption);
     for(auto control:{minButton,maxButton,closeButton})RedrawWindow(control,nullptr,nullptr,RDW_INVALIDATE|RDW_NOERASE|RDW_UPDATENOW);
     }
+    UpdateWorkspaceScrollbar();
     InvalidateRect(app,nullptr,FALSE);
+}
+bool HitWorkspaceDivider(POINT point) {
+    return workspaceView.visible&&!workspaceOnly&&MaxWorkspaceWidth(layout.client.right)>180&&
+        point.y>=Px(Header)&&point.y<layout.client.bottom&&std::abs(point.x-workspaceRight)<=Px(4);
+}
+void ResizeWorkspace(int x) {
+    int width=std::clamp(MulDiv(x-sideWidth-workspaceDragOffset,96,dpi),180,MaxWorkspaceWidth(layout.client.right));
+    if(Px(width)==workspaceRight-sideWidth)return;
+    workspaceView.width=width;
+    Layout(true);
+    RECT affected{sideWidth,Px(Header),layout.client.right,layout.client.bottom};
+    RedrawWindow(app,&affected,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_NOERASE|RDW_UPDATENOW);
 }
 void RefreshChats() {
     if(!historyList)return;
@@ -335,6 +384,74 @@ void RefreshChats() {
 chat::SavedChat* ActiveChat() {
     auto item=std::find_if(savedHistory.chats.begin(),savedHistory.chats.end(),[](const auto& chat){return chat.id==savedHistory.activeId;});
     return item==savedHistory.chats.end()?nullptr:&*item;
+}
+void StyleWorkspaceTree() {
+    constexpr COLORREF mask=RGB(255,0,255);
+    int size=Px(18);
+    auto icons=ImageList_Create(size,size,ILC_COLOR24|ILC_MASK,2,0);
+    if(icons) {
+        auto screen=GetDC(workspaceTree);auto dc=CreateCompatibleDC(screen);
+        auto bitmap=CreateCompatibleBitmap(screen,size,size);
+        if(dc&&bitmap) {
+            auto previous=SelectObject(dc,bitmap);
+            Fill(dc,{0,0,size,size},mask);
+            POINT folder[]{{Px(2),Px(5)},{Px(6),Px(5)},{Px(8),Px(7)},{Px(16),Px(7)},
+                {Px(16),Px(14)},{Px(2),Px(14)},{Px(2),Px(5)}};
+            auto pen=CreatePen(PS_SOLID,Px(1),RGB(203,171,112));auto oldPen=SelectObject(dc,pen);
+            Polyline(dc,folder,static_cast<int>(std::size(folder)));
+            SelectObject(dc,oldPen);DeleteObject(pen);
+            SelectObject(dc,previous);ImageList_AddMasked(icons,bitmap,mask);
+            SelectObject(dc,bitmap);
+            Fill(dc,{0,0,size,size},mask);
+            POINT file[]{{Px(4),Px(3)},{Px(11),Px(3)},{Px(14),Px(6)},{Px(14),Px(15)},
+                {Px(4),Px(15)},{Px(4),Px(3)}};
+            pen=CreatePen(PS_SOLID,Px(1),RGB(160,174,188));oldPen=SelectObject(dc,pen);
+            Polyline(dc,file,static_cast<int>(std::size(file)));
+            SelectObject(dc,oldPen);DeleteObject(pen);
+            SelectObject(dc,previous);ImageList_AddMasked(icons,bitmap,mask);
+        }
+        if(bitmap)DeleteObject(bitmap);
+        if(dc)DeleteDC(dc);
+        ReleaseDC(workspaceTree,screen);
+        if(ImageList_GetImageCount(icons)==2) {
+            TreeView_SetImageList(workspaceTree,icons,TVSIL_NORMAL);
+            if(workspaceIcons)ImageList_Destroy(workspaceIcons);
+            workspaceIcons=icons;
+        }else ImageList_Destroy(icons);
+    }
+    SendMessageW(workspaceTree,WM_SETFONT,reinterpret_cast<WPARAM>(smallFont),FALSE);
+    TreeView_SetIndent(workspaceTree,Px(18));
+    TreeView_SetItemHeight(workspaceTree,Px(24));
+}
+LRESULT DrawWorkspaceTree(NMTVCUSTOMDRAW& draw) {
+    if(draw.nmcd.dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
+    if(draw.nmcd.dwDrawStage!=CDDS_ITEMPREPAINT)return CDRF_DODEFAULT;
+    auto item=reinterpret_cast<HTREEITEM>(draw.nmcd.dwItemSpec);
+    RECT label{};
+    if(!TreeView_GetItemRect(workspaceTree,item,&label,TRUE))return CDRF_DODEFAULT;
+    wchar_t name[1024]{};
+    TVITEMW data{};data.hItem=item;data.mask=TVIF_TEXT|TVIF_IMAGE|TVIF_CHILDREN|TVIF_STATE;
+    data.pszText=name;data.cchTextMax=static_cast<int>(std::size(name));data.stateMask=TVIS_EXPANDED;
+    if(!TreeView_GetItem(workspaceTree,&data))return CDRF_DODEFAULT;
+    auto dc=draw.nmcd.hdc;
+    RECT client{};GetClientRect(workspaceTree,&client);
+    const bool selected=item==TreeView_GetSelection(workspaceTree);
+    Fill(dc,{0,label.top,client.right,label.bottom},selected?RGB(48,59,69):Background);
+    const int centerY=(label.top+label.bottom)/2,iconWidth=workspaceIcons?Px(18):0;
+    if(workspaceIcons)ImageList_Draw(workspaceIcons,data.iImage,dc,label.left-iconWidth,centerY-Px(9),ILD_TRANSPARENT);
+    if(data.cChildren) {
+        int x=label.left-iconWidth-TreeView_GetIndent(workspaceTree)/2;
+        if(data.state&TVIS_EXPANDED) {
+            Line(dc,x-Px(3),centerY-Px(2),x,centerY+Px(1),Muted);
+            Line(dc,x,centerY+Px(1),x+Px(4),centerY-Px(3),Muted);
+        }else {
+            Line(dc,x-Px(2),centerY-Px(3),x+Px(1),centerY,Muted);
+            Line(dc,x+Px(1),centerY,x-Px(3),centerY+Px(4),Muted);
+        }
+    }
+    Text(dc,name,{label.left+Px(1),label.top,client.right-Px(5),label.bottom},smallFont,Ink,
+        DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+    return CDRF_SKIPDEFAULT;
 }
 HTREEITEM AddWorkspaceItem(HTREEITEM parent,const std::wstring& label,int icon,bool expandable) {
     TVINSERTSTRUCTW entry{};
@@ -364,10 +481,10 @@ void LoadWorkspaceChildren(HTREEITEM parent) {
         return CompareStringOrdinal(a.name.c_str(),-1,b.name.c_str(),-1,TRUE)==CSTR_LESS_THAN;
     });
     for(const auto& entry:entries) {
-        auto item=AddWorkspaceItem(parent,entry.name,entry.folder?workspaceFolderIcon:workspaceFileIcon,entry.expandable);
+        auto item=AddWorkspaceItem(parent,entry.name,entry.folder?WorkspaceFolderIcon:WorkspaceFileIcon,entry.expandable);
         if(item)workspaceNodes.emplace(item,WorkspaceNode{entry.path,!entry.expandable});
     }
-    if(error||entries.empty())AddWorkspaceItem(parent,error?L"Folder unavailable":L"Empty folder",workspaceFileIcon,false);
+    if(error||entries.empty())AddWorkspaceItem(parent,error?L"Folder unavailable":L"Empty folder",WorkspaceFileIcon,false);
 }
 void RestoreWorkspaceExpansion(HTREEITEM item) {
     auto node=workspaceNodes.find(item);
@@ -410,7 +527,7 @@ void RefreshWorkspaceTree(bool reload) {
     if(!root.empty()) {
         auto label=root.filename().wstring();
         if(label.empty())label=root.wstring();
-        auto item=AddWorkspaceItem(TVI_ROOT,label,workspaceFolderIcon,true);
+        auto item=AddWorkspaceItem(TVI_ROOT,label,WorkspaceFolderIcon,true);
         if(item) {
             workspaceNodes.emplace(item,WorkspaceNode{root});
             RestoreWorkspaceExpansion(item);
@@ -427,6 +544,22 @@ void ShowWorkspace(bool visible) {
     Layout();
     SetTimer(app,WindowPlacementTimer,350,nullptr);
     SetFocus(visible?workspaceTree:workspaceButton);
+}
+bool PreviewHasEdits() {
+    return previewDocument&&previewEdit&&!loadingPreviewText&&SendMessageW(previewEdit,EM_GETMODIFY,0,0)!=0;
+}
+bool ConfirmPreviewChanges() {
+    if(!PreviewHasEdits())return true;
+    auto prompt=L"Save changes to "+previewTitle+L"?";
+    auto choice=ShowModalMessage(app,prompt.c_str(),L"Unsaved changes",MB_YESNOCANCEL);
+    return choice==IDNO||(choice==IDYES&&SavePreviewDocument());
+}
+bool CloseWorkspacePreview() {
+    if(!ConfirmPreviewChanges())return false;
+    previewActive=false;
+    previewImage.reset();
+    previewDocument.reset();
+    return true;
 }
 void ChooseWorkspace(HWND owner) {
     StopWatch();
@@ -457,12 +590,12 @@ void ChooseWorkspace(HWND owner) {
         std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> path(selected,CoTaskMemFree);
         item=ActiveChat();
         if(!item||item->id!=id)return;
+        if(item->workspace!=path.get()&&!CloseWorkspacePreview())return;
         auto previous=item->workspace;
         item->workspace=path.get();
         try {chat::SaveChatHistory(configDirectory,savedHistory);}
         catch(...) {item->workspace=std::move(previous);throw;}
-        RefreshWorkspaceTree();
-        InvalidateRect(owner,nullptr,FALSE);
+        Layout();
     }catch(const std::exception& error){ShowModalMessage(owner,chat::Wide(error.what()).c_str(),L"Workspace",MB_OK|MB_ICONERROR);}
 }
 void PersistChat() {
@@ -484,6 +617,7 @@ void OpenChat(size_t index) {
     if(index>=savedHistory.chats.size())return;
     auto id=savedHistory.chats[index].id;
     if(id==savedHistory.activeId)return;
+    if(!CloseWorkspacePreview())return;
     StopWatch();
     if(busy)StopAgent();else PersistChat();
     ++generation;streamingMessage.reset();currentPrompt.reset();activeStep.reset();pendingAttachments.clear();
@@ -504,6 +638,7 @@ void DeleteChat(size_t index) {
     if(index>=savedHistory.chats.size())return;
     if(!historyWritable){ShowModalMessage(app,L"History could not be loaded. Repair chat-history.json and restart before deleting saved chats.",L"Chat history",MB_OK|MB_ICONERROR);return;}
     auto id=savedHistory.chats[index].id;bool active=id==savedHistory.activeId;
+    if(active&&!CloseWorkspacePreview())return;
     if(active)StopWatch();
     if(active&&busy)StopAgent();else PersistChat();
     try {
@@ -553,12 +688,14 @@ LRESULT CALLBACK HistoryListProc(HWND window,UINT message,WPARAM wParam,LPARAM l
     return result;
 }
 void Reset() {
+    if(!CloseWorkspacePreview())return;
+    if(workspaceOnly)workspaceView.visible=false;
     StopWatch();
     if(busy)StopAgent();else PersistChat();
     worker->Cancel();++generation;busy=false;streamingMessage.reset();currentPrompt.reset();activeStep.reset();messages.clear();apiHistory.clear();textAnchor=textEnd={};scroll=0;
     pendingAttachments.clear();
     SetWindowTextW(sendButton,L"Send message");InvalidateRect(sendButton,nullptr,TRUE);
-    restoringChat=true;SetWindowTextW(input,L"");restoringChat=false;savedHistory.activeId.clear();PersistChat();InvalidateRect(app,nullptr,TRUE);SetFocus(input);
+    restoringChat=true;SetWindowTextW(input,L"");restoringChat=false;savedHistory.activeId.clear();PersistChat();Layout();SetFocus(input);
 }
 void InitModalChrome(HWND window,const wchar_t* title,int contentWidth,int contentHeight,bool centerOnMonitor=false);
 int ShowModalMessage(HWND owner,const wchar_t* text,const wchar_t* title,UINT type);
@@ -1957,14 +2094,14 @@ void Paint(HDC dc) {
     Line(dc,sideWidth,Px(Header),sideWidth,r.client.bottom);
     int sectionTop=Px(Header+72+56+32);
     if(sidebarWide)Text(dc,L"CHAT HISTORY",{Px(24),sectionTop,sideWidth-Px(24),sectionTop+Px(20)},labelFont,Muted,DT_SINGLELINE|DT_NOPREFIX);
-    if(workspaceView.visible) {
+    if(workspaceView.visible&&!(workspaceOnly&&previewActive)) {
         Fill(dc,{sideWidth+1,Px(Header),workspaceRight,r.client.bottom},Background);
         Text(dc,L"WORKSPACE",{sideWidth+Px(12),Px(Header),workspaceRight-Px(48),Px(Header+48)},
             labelFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
         Line(dc,sideWidth,Px(Header+48)-1,workspaceRight,Px(Header+48)-1);
-        if(!workspaceOnly)Line(dc,workspaceRight-1,Px(Header),workspaceRight-1,r.client.bottom);
+        if(!workspaceOnly)Line(dc,workspaceRight-1,Px(Header),workspaceRight-1,r.client.bottom,resizingWorkspace?Muted:Border);
     }
-    if(workspaceOnly)return;
+    if(workspaceOnly||previewActive)return;
     SaveDC(dc);IntersectClipRect(dc,r.conversation.left,r.conversation.top,r.conversation.right,r.conversation.bottom);
     int width=r.column.right-r.column.left;
     auto items=ChatItems(dc,width);
@@ -2186,16 +2323,18 @@ INT_PTR CALLBACK ModalMessageProc(HWND window,UINT message,WPARAM wParam,LPARAM 
             SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(bodyFont),TRUE);return child;
         };
         HWND focus;
-        if((data->type&MB_TYPEMASK)==MB_YESNO){focus=button(L"Yes",IDYES,254,BS_DEFPUSHBUTTON);button(L"No",IDNO,364,0);}
+        if((data->type&MB_TYPEMASK)==MB_YESNOCANCEL){
+            button(L"Save",IDYES,144,0);button(L"Discard",IDNO,254,0);focus=button(L"Cancel",IDCANCEL,364,BS_DEFPUSHBUTTON);
+        }else if((data->type&MB_TYPEMASK)==MB_YESNO){focus=button(L"Yes",IDYES,254,BS_DEFPUSHBUTTON);button(L"No",IDNO,364,0);}
         else focus=button(L"OK",IDOK,364,BS_DEFPUSHBUTTON);
         SetFocus(focus);return FALSE;
     }
     if(message==WM_COMMAND) {
         int id=LOWORD(wParam);
         if(id==IDOK||id==IDYES||id==IDNO){EndDialog(window,id);return TRUE;}
-        if(id==IDCANCEL){EndDialog(window,(data->type&MB_TYPEMASK)==MB_YESNO?IDNO:IDOK);return TRUE;}
+        if(id==IDCANCEL){EndDialog(window,(data->type&MB_TYPEMASK)==MB_YESNOCANCEL?IDCANCEL:(data->type&MB_TYPEMASK)==MB_YESNO?IDNO:IDOK);return TRUE;}
     }
-    if(message==WM_CLOSE){EndDialog(window,(data->type&MB_TYPEMASK)==MB_YESNO?IDNO:IDOK);return TRUE;}
+    if(message==WM_CLOSE){EndDialog(window,(data->type&MB_TYPEMASK)==MB_YESNOCANCEL?IDCANCEL:(data->type&MB_TYPEMASK)==MB_YESNO?IDNO:IDOK);return TRUE;}
     if(message==WM_CTLCOLORDLG||message==WM_CTLCOLORSTATIC) {
         auto dc=reinterpret_cast<HDC>(wParam);SetTextColor(dc,Ink);SetBkColor(dc,Surface);return reinterpret_cast<INT_PTR>(surfaceBrush);
     }
@@ -2299,6 +2438,349 @@ void OpenTranscript() {
     auto window=CreateWindowExW(0,cls.lpszClassName,L"Chat history ? select text and press Ctrl+C",WS_OVERLAPPEDWINDOW|WS_VISIBLE,CW_USEDEFAULT,CW_USEDEFAULT,Px(800),Px(600),app,nullptr,cls.hInstance,nullptr);
     auto menu=CreateMenu();AppendMenuW(menu,MF_STRING,2,L"Select all");SetMenu(window,menu);SetFocus(window);
 }
+namespace {
+DWORD CALLBACK ReadPreviewRtf(DWORD_PTR cookie,LPBYTE buffer,LONG capacity,LONG* read) {
+    auto& source=*reinterpret_cast<std::string_view*>(cookie);
+    const auto size=std::min(source.size(),static_cast<size_t>(capacity));
+    memcpy(buffer,source.data(),size);
+    source.remove_prefix(size);*read=static_cast<LONG>(size);
+    return 0;
+}
+void RefreshPreviewHeader() {
+    ShowWindow(previewSave,previewDocument?SW_SHOWNA:SW_HIDE);
+    EnableWindow(previewSave,PreviewHasEdits());
+    bool markdown=previewDocument&&previewDocument->markdown;
+    ShowWindow(previewSource,markdown?SW_SHOWNA:SW_HIDE);
+    if(markdown)SetWindowTextW(previewSource,previewDocument->source?L"Show formatted Markdown":L"Edit Markdown source");
+    InvalidateRect(previewWindow,nullptr,FALSE);
+}
+void LoadPreviewEditor(const std::wstring& text,const std::wstring& language,bool formatted,bool readOnly) {
+    auto rtf=chat::WorkspacePreviewRtf(text,language,formatted);
+    std::string_view source(rtf);
+    EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&source),0,ReadPreviewRtf};
+    loadingPreviewText=true;
+    SendMessageW(previewEdit,EM_SETREADONLY,FALSE,0);
+    SendMessageW(previewEdit,EM_SETTARGETDEVICE,0,language.empty()?0:1);
+    SendMessageW(previewEdit,EM_STREAMIN,SF_RTF,reinterpret_cast<LPARAM>(&stream));
+    SendMessageW(previewEdit,EM_SETREADONLY,readOnly,0);
+    SendMessageW(previewEdit,EM_SETMODIFY,FALSE,0);
+    SendMessageW(previewEdit,EM_SETSEL,0,0);
+    SendMessageW(previewEdit,WM_VSCROLL,SB_TOP,0);
+    loadingPreviewText=false;
+}
+void ShowPreviewDocument() {
+    const auto& document=*previewDocument;
+    bool formatted=document.markdown&&!document.source;
+    LoadPreviewEditor(document.file.text,document.language,formatted,formatted);
+    RefreshPreviewHeader();
+}
+bool SavePreviewDocument() {
+    if(!PreviewHasEdits())return true;
+    auto& document=*previewDocument;
+    auto length=GetWindowTextLengthW(previewEdit);
+    std::wstring text(static_cast<size_t>(length)+1,L'\0');
+    text.resize(GetWindowTextW(previewEdit,text.data(),length+1));
+    try {chat::SavePreviewText(document.path,document.file,NormalizeLineBreaks(text,false));}
+    catch(const std::exception& error) {
+        ShowModalMessage(app,chat::Wide(error.what()).c_str(),L"Save file",MB_OK|MB_ICONERROR);return false;
+    }
+    if(!document.language.empty()) {
+        CHARRANGE selection{};POINT offset{};
+        SendMessageW(previewEdit,EM_EXGETSEL,0,reinterpret_cast<LPARAM>(&selection));
+        SendMessageW(previewEdit,EM_GETSCROLLPOS,0,reinterpret_cast<LPARAM>(&offset));
+        ShowPreviewDocument();
+        SendMessageW(previewEdit,EM_EXSETSEL,0,reinterpret_cast<LPARAM>(&selection));
+        SendMessageW(previewEdit,EM_SETSCROLLPOS,0,reinterpret_cast<LPARAM>(&offset));
+    }else {
+        SendMessageW(previewEdit,EM_SETMODIFY,FALSE,0);
+        RefreshPreviewHeader();
+    }
+    return true;
+}
+void DrawPreviewButton(const DRAWITEMSTRUCT& item) {
+    auto dc=item.hDC;auto rect=item.rcItem;
+    POINT cursor{};GetCursorPos(&cursor);ScreenToClient(item.hwndItem,&cursor);
+    bool disabled=(item.itemState&ODS_DISABLED)!=0;
+    Fill(dc,rect,!disabled&&PtInRect(&rect,cursor)?Surface:Background);
+    COLORREF color=disabled?Border:Ink;
+    int x=(rect.left+rect.right)/2,y=(rect.top+rect.bottom)/2;
+    auto pen=CreatePen(PS_SOLID,Px(1),color);auto previous=SelectObject(dc,pen);
+    if(item.hwndItem==previewSave) {
+        POINT disk[]{{x-Px(8),y-Px(8)},{x+Px(5),y-Px(8)},{x+Px(8),y-Px(5)},
+            {x+Px(8),y+Px(8)},{x-Px(8),y+Px(8)},{x-Px(8),y-Px(8)}};
+        Polyline(dc,disk,static_cast<int>(std::size(disk)));
+        POINT label[]{{x-Px(4),y-Px(8)},{x-Px(4),y-Px(2)},{x+Px(4),y-Px(2)},{x+Px(4),y-Px(8)}};
+        Polyline(dc,label,static_cast<int>(std::size(label)));
+        POINT notch[]{{x-Px(4),y+Px(8)},{x-Px(4),y+Px(3)},{x+Px(4),y+Px(3)},{x+Px(4),y+Px(8)}};
+        Polyline(dc,notch,static_cast<int>(std::size(notch)));
+    }else if(previewDocument&&previewDocument->source) {
+        Text(dc,L"\uf341",rect,navIconFont,color,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
+    }else {
+        POINT pencil[]{{x-Px(8),y+Px(8)},{x-Px(6),y+Px(2)},{x+Px(4),y-Px(8)},
+            {x+Px(8),y-Px(4)},{x-Px(2),y+Px(6)},{x-Px(8),y+Px(8)}};
+        Polyline(dc,pencil,static_cast<int>(std::size(pencil)));
+    }
+    SelectObject(dc,previous);DeleteObject(pen);
+    if(item.itemState&ODS_FOCUS){InflateRect(&rect,-Px(3),-Px(3));DrawFocusRect(dc,&rect);}
+}
+}
+LRESULT CALLBACK PreviewProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
+    switch(message) {
+    case WM_CREATE: {
+        auto instance=reinterpret_cast<CREATESTRUCTW*>(lParam)->hInstance;
+        previewEdit=CreateWindowW(MSFTEDIT_CLASS,L"",WS_CHILD|WS_CLIPSIBLINGS|WS_TABSTOP|WS_VSCROLL|WS_HSCROLL|
+            ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,0,0,0,0,window,reinterpret_cast<HMENU>(18),instance,nullptr);
+        if(!previewEdit)return -1;
+        SetWindowSubclass(previewEdit,PreviewEditProc,1,0);
+        previewVerticalScroll=CreateWindowW(DarkScrollbarClass,L"Preview vertical scrollbar",WS_CHILD|WS_CLIPSIBLINGS,
+            0,0,0,0,window,reinterpret_cast<HMENU>(21),instance,nullptr);
+        previewHorizontalScroll=CreateWindowW(DarkScrollbarClass,L"Preview horizontal scrollbar",WS_CHILD|WS_CLIPSIBLINGS,
+            0,0,0,0,window,reinterpret_cast<HMENU>(22),instance,nullptr);
+        previewSave=CreateWindowW(L"BUTTON",L"Save file",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
+            0,0,0,0,window,reinterpret_cast<HMENU>(23),instance,nullptr);
+        previewSource=CreateWindowW(L"BUTTON",L"Edit Markdown source",WS_CHILD|WS_TABSTOP|BS_OWNERDRAW,
+            0,0,0,0,window,reinterpret_cast<HMENU>(24),instance,nullptr);
+        for(auto button:{previewSave,previewSource}) {
+            TOOLINFOW tool{};tool.cbSize=sizeof(tool);tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;
+            tool.hwnd=app;tool.uId=reinterpret_cast<UINT_PTR>(button);tool.lpszText=LPSTR_TEXTCALLBACKW;
+            SendMessageW(navTooltips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+        }
+        SendMessageW(previewEdit,EM_SETBKGNDCOLOR,0,Background);
+        SendMessageW(previewEdit,EM_EXLIMITTEXT,0,1024*1024);
+        SendMessageW(previewEdit,EM_SETEVENTMASK,0,ENM_CHANGE);
+        return 0;
+    }
+    case WM_SIZE: {
+        const int inset=Px(16),top=Px(48)+inset;
+        SetWindowPos(previewEdit,nullptr,inset,top,std::max(1,static_cast<int>(LOWORD(lParam))-2*inset),
+            std::max(1,static_cast<int>(HIWORD(lParam))-top-inset),SWP_NOZORDER|SWP_NOACTIVATE);
+        SetWindowPos(previewSave,nullptr,LOWORD(lParam)-Px(44),Px(6),Px(36),Px(36),SWP_NOZORDER|SWP_NOACTIVATE);
+        SetWindowPos(previewSource,nullptr,LOWORD(lParam)-Px(84),Px(6),Px(36),Px(36),SWP_NOZORDER|SWP_NOACTIVATE);
+        UpdatePreviewScrollbars();
+        InvalidateRect(window,nullptr,FALSE);
+        return 0;
+    }
+    case WM_SETFOCUS:if(IsWindowVisible(previewEdit))SetFocus(previewEdit);break;
+    case WM_DRAWITEM:DrawPreviewButton(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam));return TRUE;
+    case WM_COMMAND:
+        if(LOWORD(wParam)==18&&HIWORD(wParam)==EN_CHANGE&&!loadingPreviewText)RefreshPreviewHeader();
+        if(LOWORD(wParam)==23&&HIWORD(wParam)==BN_CLICKED){SavePreviewDocument();SetFocus(previewEdit);}
+        if(LOWORD(wParam)==24&&HIWORD(wParam)==BN_CLICKED&&previewDocument&&ConfirmPreviewChanges()) {
+            previewDocument->source=!previewDocument->source;ShowPreviewDocument();SetFocus(previewEdit);
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};auto dc=BeginPaint(window,&paint);
+        RECT rect{};GetClientRect(window,&rect);Fill(dc,rect,Background);
+        const int header=Px(48),inset=Px(16);
+        int rightInset=Px(previewDocument?(previewDocument->markdown?88:48):16);
+        auto title=previewTitle+(PreviewHasEdits()?L" *":L"");
+        Text(dc,title,{inset,0,rect.right-rightInset,header},labelFont,Ink,
+            DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        Line(dc,0,header-1,rect.right,header-1);
+        if(previewImage&&previewImage->bitmap) {
+            auto size=chat::FitChatImage(previewImage->width,previewImage->height,rect.right-2*inset,rect.bottom-header-2*inset);
+            auto memory=CreateCompatibleDC(dc);
+            auto previous=SelectObject(memory,previewImage->bitmap);
+            SetStretchBltMode(dc,HALFTONE);SetBrushOrgEx(dc,0,0,nullptr);
+            StretchBlt(dc,(rect.right-size.cx)/2,header+(rect.bottom-header-size.cy)/2,size.cx,size.cy,
+                memory,0,0,previewImage->width,previewImage->height,SRCCOPY);
+            SelectObject(memory,previous);DeleteDC(memory);
+        }
+        EndPaint(window,&paint);return 0;
+    }
+    case WM_ERASEBKGND:return 1;
+    case WM_DESTROY:
+        for(auto button:{previewSave,previewSource}) {
+            TOOLINFOW tool{};tool.cbSize=sizeof(tool);tool.uFlags=TTF_IDISHWND;
+            tool.hwnd=app;tool.uId=reinterpret_cast<UINT_PTR>(button);
+            SendMessageW(navTooltips,TTM_DELTOOLW,0,reinterpret_cast<LPARAM>(&tool));
+        }
+        previewEdit=nullptr;previewWindow=nullptr;previewVerticalScroll=nullptr;previewHorizontalScroll=nullptr;
+        previewSave=nullptr;previewSource=nullptr;previewImage.reset();previewDocument.reset();return 0;
+    }
+    return DefWindowProcW(window,message,wParam,lParam);
+}
+void OpenWorkspacePreview(HTREEITEM item) {
+    const auto node=workspaceNodes.find(item);
+    if(node==workspaceNodes.end())return;
+    std::error_code error;
+    auto path=node->second.path;
+    if(!std::filesystem::is_regular_file(path,error))return;
+    if(previewDocument&&previewDocument->path==path)return;
+    if(!ConfirmPreviewChanges()) {
+        for(const auto& entry:workspaceNodes)if(entry.second.path==previewDocument->path){
+            TreeView_SelectItem(workspaceTree,entry.first);break;
+        }
+        return;
+    }
+    static auto richEdit=LoadLibraryW(L"Msftedit.dll");
+    if(!richEdit){ShowModalMessage(app,L"Could not start the file preview.",L"Workspace",MB_OK|MB_ICONERROR);return;}
+    if(!previewWindow) {
+        auto instance=GetModuleHandleW(nullptr);
+        WNDCLASSW cls{};cls.lpfnWndProc=PreviewProc;cls.lpszClassName=L"ChatWorkspacePreview";cls.hInstance=instance;
+        cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&cls);
+        previewWindow=CreateWindowW(cls.lpszClassName,L"Workspace preview",WS_CHILD|WS_CLIPCHILDREN|WS_CLIPSIBLINGS,
+            0,0,0,0,app,reinterpret_cast<HMENU>(17),instance,nullptr);
+        if(!previewWindow){ShowModalMessage(app,L"Could not open the file preview.",L"Workspace",MB_OK|MB_ICONERROR);return;}
+    }
+    auto extension=path.extension().wstring();
+    std::transform(extension.begin(),extension.end(),extension.begin(),[](wchar_t c){return static_cast<wchar_t>(towlower(c));});
+    auto language=chat::PreviewLanguage(extension);
+    previewImage.reset();
+    previewDocument.reset();
+    std::wstring text;
+    bool markdown=extension==L".md"||extension==L".markdown"||extension==L".mdown";
+    if(chat::ImageLink(extension.empty()?L"":L"image"+extension)) {
+        previewImage=chat::LoadChatImage(path.wstring());
+        text=previewImage->error;
+    }else try {
+        auto file=chat::ReadPreviewText(path);
+        file.text=NormalizeLineBreaks(file.text,false);
+        previewDocument=PreviewDocument{path,std::move(file),std::move(language),markdown};
+    }catch(const std::exception& err) {
+        text=chat::Wide(err.what());
+    }
+    const bool image=previewImage&&previewImage->bitmap;
+    if(previewDocument)ShowPreviewDocument();
+    else if(!image)LoadPreviewEditor(text,{},false,true);
+    ShowWindow(previewEdit,image?SW_HIDE:SW_SHOW);
+    previewTitle=path.filename().wstring();
+    SetWindowTextW(previewWindow,previewTitle.c_str());
+    previewActive=true;
+    Layout();
+    RefreshPreviewHeader();
+    UpdatePreviewScrollbars();
+    InvalidateRect(previewWindow,nullptr,FALSE);
+    SetFocus(image?previewWindow:previewEdit);
+}
+namespace {
+void UpdateDarkScrollbars(HWND target,HWND verticalWindow,HWND horizontalWindow) {
+    if(!target)return;
+    auto visible=[&](LONG object,SCROLLBARINFO& bar) {
+        return IsWindowVisible(target)&&GetScrollBarInfo(target,object,&bar)&&
+            !(bar.rgstate[0]&STATE_SYSTEM_INVISIBLE)&&
+            bar.rcScrollBar.right>bar.rcScrollBar.left&&bar.rcScrollBar.bottom>bar.rcScrollBar.top;
+    };
+    auto place=[](HWND window,bool show,RECT rect) {
+        if(!window)return;
+        if(!show){if(IsWindowVisible(window))ShowWindow(window,SW_HIDE);return;}
+        auto parent=GetParent(window);
+        MapWindowPoints(nullptr,parent,reinterpret_cast<POINT*>(&rect),2);
+        RECT previous{};GetWindowRect(window,&previous);
+        MapWindowPoints(nullptr,parent,reinterpret_cast<POINT*>(&previous),2);
+        if(!IsWindowVisible(window)||!EqualRect(&previous,&rect))
+            SetWindowPos(window,HWND_TOP,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,
+                SWP_NOACTIVATE|SWP_NOCOPYBITS|SWP_SHOWWINDOW);
+        InvalidateRect(window,nullptr,FALSE);
+    };
+    SCROLLBARINFO vertical{sizeof(vertical)},horizontal{sizeof(horizontal)};
+    bool showVertical=visible(OBJID_VSCROLL,vertical),showHorizontal=visible(OBJID_HSCROLL,horizontal);
+    if(showVertical&&showHorizontal)horizontal.rcScrollBar.right=vertical.rcScrollBar.right;
+    place(verticalWindow,showVertical,vertical.rcScrollBar);
+    place(horizontalWindow,showHorizontal,horizontal.rcScrollBar);
+}
+void UpdateWorkspaceScrollbar() {UpdateDarkScrollbars(workspaceTree,workspaceScroll,workspaceHorizontalScroll);}
+void UpdatePreviewScrollbars() {UpdateDarkScrollbars(previewEdit,previewVerticalScroll,previewHorizontalScroll);}
+int DarkScrollbarTrackLength(HWND window,HWND target,bool vertical) {
+    RECT rect{};GetClientRect(window,&rect);
+    if(vertical)return rect.bottom;
+    SCROLLBARINFO nativeBar{sizeof(nativeBar)};
+    if(GetScrollBarInfo(target,OBJID_HSCROLL,&nativeBar))return nativeBar.rcScrollBar.right-nativeBar.rcScrollBar.left;
+    return rect.right;
+}
+RECT DarkScrollbarThumb(HWND window,HWND target,bool vertical,const SCROLLINFO& info) {
+    RECT rect{};GetClientRect(window,&rect);
+    int track=DarkScrollbarTrackLength(window,target,vertical);
+    int range=std::max(1,info.nMax-info.nMin+1);
+    int length=std::clamp(MulDiv(track,static_cast<int>(info.nPage),range),std::min(track,Px(24)),track);
+    int top=MulDiv(track-length,info.nPos-info.nMin,std::max(1,range-static_cast<int>(info.nPage)));
+    int inset=std::min(Px(4),static_cast<int>(vertical?rect.right:rect.bottom)/3);
+    return vertical?RECT{inset,top,rect.right-inset,top+length}:RECT{top,inset,top+length,rect.bottom-inset};
+}
+LRESULT CALLBACK DarkScrollbarProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
+    static int dragOffset=-1;
+    const bool preview=GetParent(window)!=app;
+    auto target=preview?previewEdit:workspaceTree;
+    const bool vertical=window==(preview?previewVerticalScroll:workspaceScroll);
+    const int bar=vertical?SB_VERT:SB_HORZ;
+    const UINT scrollMessage=vertical?WM_VSCROLL:WM_HSCROLL;
+    SCROLLINFO info{sizeof(info),SIF_RANGE|SIF_PAGE|SIF_POS};
+    switch(message) {
+    case WM_ERASEBKGND:return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};auto output=BeginPaint(window,&paint);
+        RECT rect{};GetClientRect(window,&rect);
+        if(rect.right>0&&rect.bottom>0) {
+            auto dc=CreateCompatibleDC(output);auto bitmap=CreateCompatibleBitmap(output,rect.right,rect.bottom);
+            auto previous=SelectObject(dc,bitmap);
+            Fill(dc,rect,Background);
+            if(GetScrollInfo(target,bar,&info)&&info.nMax-info.nMin>=static_cast<int>(info.nPage))
+                Round(dc,DarkScrollbarThumb(window,target,vertical,info),GetCapture()==window?Muted:RGB(80,80,80),Px(6));
+            BitBlt(output,0,0,rect.right,rect.bottom,dc,0,0,SRCCOPY);
+            SelectObject(dc,previous);DeleteObject(bitmap);DeleteDC(dc);
+        }
+        EndPaint(window,&paint);return 0;
+    }
+    case WM_LBUTTONDOWN:
+        if(GetScrollInfo(target,bar,&info)) {
+            auto thumb=DarkScrollbarThumb(window,target,vertical,info);
+            int point=vertical?GET_Y_LPARAM(lParam):GET_X_LPARAM(lParam);
+            int start=vertical?thumb.top:thumb.left,end=vertical?thumb.bottom:thumb.right;
+            if(point>=start&&point<end) {
+                dragOffset=point-start;SetCapture(window);InvalidateRect(window,nullptr,FALSE);
+            }else if(point<DarkScrollbarTrackLength(window,target,vertical))
+                SendMessageW(target,scrollMessage,point<start?SB_PAGEUP:SB_PAGEDOWN,0);
+        }
+        return 0;
+    case WM_MOUSEMOVE:
+        if(GetCapture()==window&&dragOffset>=0&&GetScrollInfo(target,bar,&info)) {
+            auto thumb=DarkScrollbarThumb(window,target,vertical,info);
+            int travel=DarkScrollbarTrackLength(window,target,vertical)-(vertical?thumb.bottom-thumb.top:thumb.right-thumb.left);
+            if(travel>0) {
+                int range=std::max(0,info.nMax-info.nMin+1-static_cast<int>(info.nPage));
+                int point=vertical?GET_Y_LPARAM(lParam):GET_X_LPARAM(lParam);
+                int position=info.nMin+MulDiv(std::clamp(point-dragOffset,0,travel),range,travel);
+                if(preview) {
+                    POINT pixels{};SendMessageW(target,EM_GETSCROLLPOS,0,reinterpret_cast<LPARAM>(&pixels));
+                    if(vertical)pixels.y=position;else pixels.x=position;
+                    SendMessageW(target,EM_SETSCROLLPOS,0,reinterpret_cast<LPARAM>(&pixels));
+                }else if(vertical) {
+                    auto item=TreeView_GetFirstVisible(workspaceTree);
+                    for(int delta=position-info.nPos;item&&delta>0;--delta)item=TreeView_GetNextVisible(workspaceTree,item);
+                    for(int delta=position-info.nPos;item&&delta<0;++delta)item=TreeView_GetPrevVisible(workspaceTree,item);
+                    if(item)TreeView_SelectSetFirstVisible(workspaceTree,item);
+                }else SendMessageW(target,WM_HSCROLL,MAKEWPARAM(SB_THUMBPOSITION,position),0);
+                InvalidateRect(window,nullptr,FALSE);
+            }
+        }
+        return 0;
+    case WM_LBUTTONUP:if(GetCapture()==window)ReleaseCapture();return 0;
+    case WM_CAPTURECHANGED:dragOffset=-1;InvalidateRect(window,nullptr,FALSE);return 0;
+    case WM_MOUSEWHEEL:return SendMessageW(target,WM_MOUSEWHEEL,wParam,lParam);
+    }
+    return DefWindowProcW(window,message,wParam,lParam);
+}
+LRESULT CALLBACK PreviewEditProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR) {
+    if(message==WM_KEYDOWN&&wParam=='S'&&(GetKeyState(VK_CONTROL)&0x8000)){SavePreviewDocument();return 0;}
+    auto result=DefSubclassProc(window,message,wParam,lParam);
+    if(message==WM_PAINT||message==WM_VSCROLL||message==WM_HSCROLL||message==WM_MOUSEWHEEL||message==EM_SETSCROLLPOS)
+        UpdatePreviewScrollbars();
+    return result;
+}
+LRESULT CALLBACK WorkspaceTreeProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR) {
+    if(message==WM_LBUTTONUP) {
+        TVHITTESTINFO hit{};hit.pt={GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        auto item=TreeView_HitTest(window,&hit);
+        auto result=DefSubclassProc(window,message,wParam,lParam);
+        if((hit.flags&(TVHT_ONITEM|TVHT_ONITEMRIGHT))&&item==TreeView_GetSelection(window))OpenWorkspacePreview(item);
+        return result;
+    }
+    auto result=DefSubclassProc(window,message,wParam,lParam);
+    if(message==WM_PAINT||message==WM_VSCROLL||message==WM_HSCROLL||message==WM_MOUSEWHEEL)UpdateWorkspaceScrollbar();
+    return result;
+}
+}
 LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
     switch(message) {
     case WM_NCCALCSIZE:
@@ -2344,20 +2826,20 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         INITCOMMONCONTROLSEX commonControls{sizeof(commonControls),ICC_WIN95_CLASSES};InitCommonControlsEx(&commonControls);
         workspacePicker=button(L"Choose workspace folder",15);ShowWindow(workspacePicker,SW_HIDE);
         workspaceTree=CreateWindowW(WC_TREEVIEWW,L"Workspace files",WS_CHILD|WS_TABSTOP|WS_CLIPSIBLINGS|
-            TVS_HASBUTTONS|TVS_HASLINES|TVS_LINESATROOT|TVS_SHOWSELALWAYS|TVS_DISABLEDRAGDROP,
+            TVS_HASBUTTONS|TVS_LINESATROOT|TVS_FULLROWSELECT|TVS_SHOWSELALWAYS|TVS_DISABLEDRAGDROP,
             0,0,0,0,window,reinterpret_cast<HMENU>(16),instance,nullptr);
         if(!workspaceTree)return -1;
+        SetWindowSubclass(workspaceTree,WorkspaceTreeProc,1,0);
         SetWindowTheme(workspaceTree,L"DarkMode_Explorer",nullptr);
         TreeView_SetBkColor(workspaceTree,Background);TreeView_SetTextColor(workspaceTree,Ink);
-        TreeView_SetLineColor(workspaceTree,Muted);
-        SHFILEINFOW icon{};
-        auto icons=reinterpret_cast<HIMAGELIST>(SHGetFileInfoW(L"folder",FILE_ATTRIBUTE_DIRECTORY,&icon,sizeof(icon),
-            SHGFI_USEFILEATTRIBUTES|SHGFI_SYSICONINDEX|SHGFI_SMALLICON));
-        workspaceFolderIcon=icon.iIcon;
-        if(icons&&SHGetFileInfoW(L"file",FILE_ATTRIBUTE_NORMAL,&icon,sizeof(icon),
-            SHGFI_USEFILEATTRIBUTES|SHGFI_SYSICONINDEX|SHGFI_SMALLICON)) {
-            workspaceFileIcon=icon.iIcon;TreeView_SetImageList(workspaceTree,icons,TVSIL_NORMAL);
-        }
+        TreeView_SetExtendedStyle(workspaceTree,TVS_EX_DOUBLEBUFFER,TVS_EX_DOUBLEBUFFER);
+        StyleWorkspaceTree();
+        scrollClass.lpfnWndProc=DarkScrollbarProc;scrollClass.lpszClassName=DarkScrollbarClass;
+        RegisterClassW(&scrollClass);
+        workspaceScroll=CreateWindowW(scrollClass.lpszClassName,L"Workspace scrollbar",WS_CHILD|WS_CLIPSIBLINGS,
+            0,0,0,0,window,reinterpret_cast<HMENU>(19),instance,nullptr);
+        workspaceHorizontalScroll=CreateWindowW(scrollClass.lpszClassName,L"Workspace horizontal scrollbar",WS_CHILD|WS_CLIPSIBLINGS,
+            0,0,0,0,window,reinterpret_cast<HMENU>(20),instance,nullptr);
         navTooltips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,window,nullptr,instance,nullptr);
         for(auto control:{newButton,historyButton,workspaceButton,workspacePicker,watchButton,settingsButton,sidebarToggle,sendButton,clearAttachmentsButton}) {
             TOOLINFOW tool{};tool.cbSize=sizeof(tool);tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;tool.hwnd=window;tool.uId=reinterpret_cast<UINT_PTR>(control);tool.lpszText=LPSTR_TEXTCALLBACKW;
@@ -2377,6 +2859,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     }
     case WM_DPICHANGED: {
         dpi=HIWORD(wParam);CreateFonts();auto rect=reinterpret_cast<RECT*>(lParam);
+        StyleWorkspaceTree();
         SetWindowPos(window,nullptr,rect->left,rect->top,rect->right-rect->left,rect->bottom-rect->top,SWP_NOZORDER|SWP_NOACTIVATE);Layout();return 0;
     }
     case WM_MOVE:
@@ -2388,6 +2871,11 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize={Px(360),Px(540)};return 0;
     case WM_COMMAND:
         if(LOWORD(wParam)==9&&HIWORD(wParam)==BN_CLICKED){
+            if(previewActive) {
+                if(!CloseWorkspacePreview())return 0;
+                if(workspaceOnly)ShowWorkspace(false);else Layout();
+                SetFocus(input);return 0;
+            }
             if(workspaceView.visible) {
                 sidebarExpanded=true;ShowWorkspace(false);
                 if(sidebarWide){SetFocus(historyList);return 0;}
@@ -2398,17 +2886,22 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             if(choice>=1000)OpenChat(choice-1000);return 0;
         }
         if(LOWORD(wParam)==7&&HIWORD(wParam)==LBN_SELCHANGE){auto index=SendMessageW(historyList,LB_GETCURSEL,0,0);if(index!=LB_ERR)OpenChat(static_cast<size_t>(index));return 0;}
-        if(LOWORD(wParam)==8&&HIWORD(wParam)==BN_CLICKED){ShowWorkspace(!workspaceView.visible);return 0;}
+        if(LOWORD(wParam)==8&&HIWORD(wParam)==BN_CLICKED){
+            if(workspaceOnly&&previewActive){if(CloseWorkspacePreview())ShowWorkspace(true);}
+            else ShowWorkspace(!workspaceView.visible);
+            return 0;
+        }
         if(LOWORD(wParam)==15&&HIWORD(wParam)==BN_CLICKED){ChooseWorkspace(window);return 0;}
         if(LOWORD(wParam)==14&&HIWORD(wParam)==BN_CLICKED){ToggleWatch();return 0;}
         if(LOWORD(wParam)==6&&HIWORD(wParam)==BN_CLICKED){pendingAttachments.clear();Layout();SetFocus(input);return 0;}
         if(LOWORD(wParam)==4){if(workspaceView.visible)ShowWorkspace(false);else{sidebarExpanded=!sidebarExpanded;Layout();}SetTimer(window,WindowPlacementTimer,350,nullptr);return 0;}
-        if(HIWORD(wParam)==BN_CLICKED){switch(LOWORD(wParam)){case 1:if(workspaceOnly)ShowWorkspace(false);Reset();break;case 2:OpenSettings();break;case 5:if(busy){if(watchEnabled)StopWatch();else StopAgent();}else Send();break;case 10:ShowWindow(window,SW_MINIMIZE);break;case 11:ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);break;case 12:PostMessageW(window,WM_CLOSE,0,0);break;}}
+        if(HIWORD(wParam)==BN_CLICKED){switch(LOWORD(wParam)){case 1:Reset();break;case 2:OpenSettings();break;case 5:if(busy){if(watchEnabled)StopWatch();else StopAgent();}else Send();break;case 10:ShowWindow(window,SW_MINIMIZE);break;case 11:ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);break;case 12:PostMessageW(window,WM_CLOSE,0,0);break;}}
         if(HIWORD(wParam)==EN_CHANGE&&LOWORD(wParam)==3){RedrawWindow(input,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE);if(!recallingPrompt){recalledPrompt.reset();promptRecallDraft.clear();}Layout(true);if(!restoringChat)SetTimer(window,9,700,nullptr);}
         return 0;
     case WM_NOTIFY: {
         auto notification=reinterpret_cast<NMHDR*>(lParam);
         if(notification->hwndFrom==workspaceTree) {
+            if(notification->code==NM_CUSTOMDRAW)return DrawWorkspaceTree(*reinterpret_cast<NMTVCUSTOMDRAW*>(lParam));
             if(notification->code==TVN_ITEMEXPANDINGW) {
                 auto change=reinterpret_cast<NMTREEVIEWW*>(lParam);
                 if(change->action==TVE_EXPAND)LoadWorkspaceChildren(change->itemNew.hItem);
@@ -2428,13 +2921,21 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
                 if(changed)SetTimer(window,WindowPlacementTimer,350,nullptr);
                 return 0;
             }
-            if(notification->code==TVN_KEYDOWN&&reinterpret_cast<NMTVKEYDOWN*>(lParam)->wVKey==VK_F5) {
-                RefreshWorkspaceTree(true);return 0;
+            if(notification->code==TVN_KEYDOWN) {
+                auto key=reinterpret_cast<NMTVKEYDOWN*>(lParam)->wVKey;
+                if(key==VK_F5){RefreshWorkspaceTree(true);return 0;}
+                if(key==VK_RETURN){OpenWorkspacePreview(TreeView_GetSelection(workspaceTree));return 0;}
             }
         }
         if(notification->hwndFrom==navTooltips&&notification->code==TTN_GETDISPINFOW) {
             auto info=reinterpret_cast<NMTTDISPINFOW*>(lParam);
             auto control=reinterpret_cast<HWND>(info->hdr.idFrom);
+            if(control==previewSave||control==previewSource) {
+                info->lpszText=const_cast<wchar_t*>(control==previewSave?L"Save file (Ctrl+S)":
+                    previewDocument&&previewDocument->source?L"Show formatted Markdown":L"Edit Markdown source");
+                return 0;
+            }
+            if(control==historyButton&&previewActive){info->lpszText=const_cast<wchar_t*>(L"Back to chat");return 0;}
             if(control==watchButton){info->lpszText=const_cast<wchar_t*>(watchEnabled?L"Stop watch mode (Ctrl+Alt+F8)":L"Watch mode");return 0;}
             if(control==workspaceButton||control==workspacePicker||(control==sidebarToggle&&workspaceView.visible)) {
                 info->lpszText=const_cast<wchar_t*>(control==workspacePicker?L"Choose workspace folder":workspaceView.visible?L"Close workspace":L"Open workspace");
@@ -2558,6 +3059,10 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         break;
     case WM_LBUTTONDOWN: {
         POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        if(HitWorkspaceDivider(point)) {
+            workspaceDragOffset=point.x-workspaceRight;
+            resizingWorkspace=true;SetCapture(window);InvalidateRect(window,nullptr,FALSE);return 0;
+        }
         if(PtInRect(&layout.conversation,point)&&!PtInRect(&layout.composer,point)) {
             UpdateWindow(window);
             for(const auto& step:stepHits)if(PtInRect(&step.rect,point)) {
@@ -2568,8 +3073,11 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         }break;
     }
     case WM_MOUSEMOVE:
+        if(resizingWorkspace){ResizeWorkspace(GET_X_LPARAM(lParam));return 0;}
         if(dragText){textEnd=HitChatText({GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)});InvalidateRect(window,&layout.conversation,FALSE);return 0;}break;
-    case WM_CAPTURECHANGED:pressedStep.reset();dragText=false;KillTimer(window,10);break;
+    case WM_CAPTURECHANGED:
+        if(resizingWorkspace){resizingWorkspace=false;SetTimer(window,WindowPlacementTimer,350,nullptr);InvalidateRect(window,nullptr,FALSE);}
+        pressedStep.reset();dragText=false;KillTimer(window,10);break;
     case WM_CONTEXTMENU: {
         POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};auto client=point;ScreenToClient(window,&client);
         if(PtInRect(&layout.conversation,client)&&!PtInRect(&layout.composer,client)) {
@@ -2581,6 +3089,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     case WM_MOUSEWHEEL:SetConversationScroll(scroll-GET_WHEEL_DELTA_WPARAM(wParam)/WHEEL_DELTA*Px(64));return 0;
     case WM_LBUTTONUP: {
         POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        if(resizingWorkspace){ResizeWorkspace(point.x);ReleaseCapture();return 0;}
         if(pressedStep) {
             auto index=*pressedStep;pressedStep.reset();ReleaseCapture();
             UpdateWindow(window);
@@ -2596,6 +3105,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     }
     case WM_SETCURSOR: {
         POINT point{};GetCursorPos(&point);ScreenToClient(window,&point);
+        if(LOWORD(lParam)==HTCLIENT&&(resizingWorkspace||HitWorkspaceDivider(point))){SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return TRUE;}
         if(LOWORD(lParam)==HTCLIENT&&!PtInRect(&layout.composer,point))for(const auto& step:stepHits)if(PtInRect(&step.rect,point)){SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
         if(LOWORD(lParam)==HTCLIENT&&PtInRect(&layout.conversation,point)&&!PtInRect(&layout.composer,point))for(const auto& link:responseLinks)if(PtInRect(&link.rect,point)){SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
         if(LOWORD(lParam)==HTCLIENT&&PtInRect(&layout.conversation,point)&&!PtInRect(&layout.composer,point)){SetCursor(LoadCursorW(nullptr,IDC_IBEAM));return TRUE;}
@@ -2636,6 +3146,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     }
     case WM_ERASEBKGND:return 1;
     case WM_CLOSE:
+        if(!ConfirmPreviewChanges())return 0;
         StopWatch();
         try{SaveInterfaceState(window);}catch(const std::exception& error){ShowModalMessage(window,chat::Wide(error.what()).c_str(),L"Window position",MB_OK|MB_ICONERROR);}
         break;
@@ -2647,6 +3158,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         KillTimer(window,11);
         KillTimer(window,9);if(busy)StopAgent();else PersistChat();
         if(worker){worker->Stop();worker.reset();}
+        if(workspaceIcons){TreeView_SetImageList(workspaceTree,nullptr,TVSIL_NORMAL);ImageList_Destroy(workspaceIcons);}
         {MSG pending;while(PeekMessageW(&pending,window,WM_APP+1,WM_APP+1,PM_REMOVE))delete reinterpret_cast<chat::Result*>(pending.lParam);}
         for(auto font:{bodyFont,labelFont,smallFont,stepFont,codeFont,navIconFont,captionIconFont})if(font)DeleteObject(font);
         for(const auto& font:markdownFonts)DeleteObject(font.second);markdownFonts.clear();
