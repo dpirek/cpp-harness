@@ -4,10 +4,22 @@
 #include <fstream>
 #include <optional>
 #include <algorithm>
+#include <set>
 #include <nlohmann/json.hpp>
 
 namespace chat {
-struct WindowState { RECT normal; bool maximized=false; bool sidebarExpanded=true; int settingsTab=105; };
+struct WorkspaceView {
+    bool visible=false;
+    std::filesystem::path root;
+    std::set<std::filesystem::path> expanded;
+};
+struct WindowState {
+    RECT normal;
+    bool maximized=false;
+    bool sidebarExpanded=true;
+    int settingsTab=105;
+    WorkspaceView workspace;
+};
 inline RECT VisibleWindowRect(RECT rect,UINT dpi=96) {
     MONITORINFO monitor{sizeof(monitor)};
     if(!GetMonitorInfoW(MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST),&monitor))return rect;
@@ -20,16 +32,29 @@ inline RECT VisibleWindowRect(RECT rect,UINT dpi=96) {
 inline std::optional<WindowState> LoadWindowState(const std::filesystem::path& directory) {
     try {
         auto path=directory/L"window-state.json";
-        if(!std::filesystem::exists(path)||std::filesystem::file_size(path)>4096)return {};
+        if(!std::filesystem::exists(path)||std::filesystem::file_size(path)>4*1024*1024)return {};
         std::ifstream file(path,std::ios::binary);auto json=nlohmann::json::parse(file);
         if(json.at("version")!=1)return {};
         auto coordinate=[&](const char* name){const auto& value=json.at(name);if(!value.is_number_integer()||value < -1000000||value > 1000000)throw std::runtime_error("Invalid window bounds.");return value.get<LONG>();};
         RECT rect{coordinate("left"),coordinate("top"),coordinate("right"),coordinate("bottom")};
         if(rect.right<=rect.left||rect.bottom<=rect.top)return {};
-        return WindowState{rect,json.at("maximized").get<bool>(),json.value("sidebar_expanded",true),json.value("settings_tab",105)};
+        WindowState state{rect,json.at("maximized").get<bool>(),json.value("sidebar_expanded",true),json.value("settings_tab",105)};
+        const auto workspace=json.find("workspace_view");
+        if(workspace!=json.end()&&workspace->is_object()) {
+            const auto visible=workspace->find("visible");
+            if(visible!=workspace->end()&&visible->is_boolean())state.workspace.visible=visible->get<bool>();
+            const auto root=workspace->find("root");
+            if(root!=workspace->end()&&root->is_string())
+                state.workspace.root=std::filesystem::u8path(root->get<std::string>());
+            const auto expanded=workspace->find("expanded");
+            if(expanded!=workspace->end()&&expanded->is_array())
+                for(const auto& entry:*expanded)if(entry.is_string())
+                    state.workspace.expanded.insert(std::filesystem::u8path(entry.get<std::string>()));
+        }
+        return state;
     }catch(...){return {};}
 }
-inline void SaveWindowState(const std::filesystem::path& directory,HWND window,bool sidebarExpanded,int settingsTab) {
+inline void SaveWindowState(const std::filesystem::path& directory,HWND window,bool sidebarExpanded,int settingsTab,const WorkspaceView& workspace) {
     WINDOWPLACEMENT placement{sizeof(placement)};
     if(!GetWindowPlacement(window,&placement))throw std::runtime_error("Could not read window position.");
     const bool minimized=IsIconic(window)!=FALSE,zoomed=IsZoomed(window)!=FALSE;
@@ -46,6 +71,9 @@ inline void SaveWindowState(const std::filesystem::path& directory,HWND window,b
     bool maximized=zoomed||(minimized&&(placement.flags&WPF_RESTORETOMAXIMIZED));
     auto json=nlohmann::json{{"version",1},{"left",rect.left},{"top",rect.top},{"right",rect.right},{"bottom",rect.bottom},{"maximized",maximized},
         {"sidebar_expanded",sidebarExpanded},{"settings_tab",settingsTab}};
+    auto expanded=nlohmann::json::array();
+    for(const auto& path:workspace.expanded)expanded.push_back(path.u8string());
+    json["workspace_view"]={{"visible",workspace.visible},{"root",workspace.root.u8string()},{"expanded",std::move(expanded)}};
     auto temporary=directory/L"window-state.json.tmp",destination=directory/L"window-state.json";
     {std::ofstream file(temporary,std::ios::binary|std::ios::trunc);file<<json.dump(2);file.flush();if(!file)throw std::runtime_error("Could not save window position.");}
     if(!MoveFileExW(temporary.c_str(),destination.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Could not replace window position settings.");
