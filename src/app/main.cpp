@@ -34,6 +34,7 @@
 #include "tools/computer_tool.h"
 #include "config/chat_history.h"
 #include "config/window_state.h"
+#include "config/terminal_settings.h"
 
 namespace {
 constexpr UINT_PTR WindowPlacementTimer=12;
@@ -42,13 +43,16 @@ constexpr UINT_PTR KeepAwakeTimer=14;
 constexpr int KeepAwakeControl=405;
 constexpr ULONGLONG MouseIdleMs=20000;
 constexpr int WatchStopHotkey=1;
+constexpr int ChatListControl=7;
+constexpr int WatchPanelInterval=27,WatchPanelCondition=28,WatchPanelAction=29,WatchPanelRepeat=30,WatchPanelStart=31;
 constexpr COLORREF Background=RGB(24,24,24), Panel=RGB(31,31,31), Surface=RGB(36,36,36);
 constexpr COLORREF ModalHeader=RGB(44,44,44), ModalBody=RGB(40,40,40);
 constexpr COLORREF Ink=RGB(240,240,240), Muted=RGB(148,148,148), Border=RGB(48,48,48);
 constexpr int Header=48, Space=24, MaxPromptLines=6;
-HWND conversationScroll,historyList,workspaceButton,historyButton,watchButton;
+HWND conversationScroll,workspaceButton,historyButton,watchButton,chatList;
 HWND workspaceTree,workspacePicker,workspaceScroll,workspaceHorizontalScroll;
 HWND terminalButton,terminalWindow;
+HWND watchIntervalInput,watchConditionInput,watchActionInput,watchRepeatButton,watchStartButton;
 bool terminalActive=false;
 HWND previewWindow,previewEdit,previewVerticalScroll,previewHorizontalScroll;
 HWND previewSave,previewSource;
@@ -63,7 +67,7 @@ struct PreviewDocument {
     bool markdown=false,source=false;
 };
 std::optional<PreviewDocument> previewDocument;
-HWND app,input,newButton,settingsButton,sidebarToggle,sendButton,clearAttachmentsButton,navTooltips,minButton,maxButton,closeButton;
+HWND app,input,newButton,settingsButton,sendButton,clearAttachmentsButton,navTooltips,minButton,maxButton,closeButton;
 HFONT bodyFont,labelFont,smallFont,stepFont,codeFont,navIconFont,captionIconFont;
 HANDLE iconFontResource=nullptr;
 std::map<std::pair<int,unsigned>,HFONT> markdownFonts;
@@ -84,13 +88,17 @@ POINT lastMousePosition{};
 ULONGLONG lastMouseActivity=0;
 LONG mouseNudgeDirection=1;
 bool watchEnabled=false;
+bool watchPanelVisible=false,watchOnly=false,watchRepeat=false;
+int watchPanelRight=0;
+bool chatsVisible=false,chatsOnly=false;
+int chatsRight=0;
+int leftPanelRight=0;
 UINT watchIntervalMs=15000;
 std::wstring watchGoal;
-bool sidebarExpanded=true,sidebarWide=true;
 chat::WorkspaceView workspaceView;
 bool workspaceOnly=false;
-bool resizingWorkspace=false;
-int workspaceDragOffset=0;
+bool resizingLeftPanel=false;
+int leftPanelDragOffset=0;
 int workspaceRight=0;
 constexpr int WorkspaceFolderIcon=0,WorkspaceFileIcon=1;
 HIMAGELIST workspaceIcons;
@@ -110,7 +118,7 @@ std::optional<size_t> recalledPrompt;
 std::wstring promptRecallDraft;
 DWORD promptDraftSelection=0;
 bool recallingPrompt=false;
-int scroll=0,sideWidth=260;
+int scroll=0,sideWidth=72;
 int conversationExtent=0,conversationPage=1;
 bool scrollDragging=false,scrollHovered=false;
 int scrollDragOffset=0,scrollRepeatDirection=0;
@@ -122,14 +130,14 @@ std::vector<chat::Attachment> pendingAttachments;
 std::unique_ptr<chat::ChatWorker> worker;
 chat::ChatHistory savedHistory;
 chat::ChatImageCache chatImages;
-int hoveredChat=-1;
-std::string pressedDeleteChat;
 bool historyWritable=true,restoringChat=false;
 std::wstring historyError;
 void StopAgent();
 void PromptActivity(const std::wstring& state);
 void StopWatch(bool log=true);
 void RefreshWorkspaceTree(bool reload=false);
+int SettingsFieldPadding(HWND window);
+void PadMultilineEdit(HWND window);
 void UpdateWorkspaceScrollbar();
 void UpdatePreviewScrollbars();
 bool SavePreviewDocument();
@@ -166,7 +174,7 @@ void CheckIdleMouse() {
     GetCursorPos(&lastMousePosition);
 }
 int ShowModalMessage(HWND,const wchar_t*,const wchar_t*,UINT);
-struct LayoutRects { RECT client{},sidebar{},column{},conversation{},composer{}; } layout;
+struct LayoutRects { RECT client{},column{},conversation{},composer{}; } layout;
 int Px(int value) { return MulDiv(value,static_cast<int>(dpi),96); }
 void Fill(HDC dc,RECT rect,COLORREF color) { auto brush=CreateSolidBrush(color);FillRect(dc,&rect,brush);DeleteObject(brush); }
 void Line(HDC dc,int x,int y,int endX,int endY,COLORREF color=Border,int width=1) {
@@ -268,7 +276,7 @@ int PromptLines(HDC dc,int width) {
     }while(paragraph<=value.size());
     return std::max(1,lines);
 }
-int MaxWorkspaceWidth(int clientWidth) {
+int MaxLeftPanelWidth(int clientWidth) {
     return std::clamp(MulDiv(clientWidth,96,dpi)-72-268,180,640);
 }
 void Layout(bool promptOnly=false) {
@@ -277,13 +285,18 @@ void Layout(bool promptOnly=false) {
     int width=layout.client.right,height=layout.client.bottom;
     if(width<=0||height<=0)return;
     const bool auxiliaryView=previewActive||terminalActive;
-    sidebarWide=!auxiliaryView&&!workspaceView.visible&&sidebarExpanded&&width>=Px(720);
-    sideWidth=sidebarWide?Px(width<Px(1000)?228:260):Px(72);
-    workspaceOnly=workspaceView.visible&&width<Px(520);
-    int workspaceWidth=Px(std::min(workspaceView.width,MaxWorkspaceWidth(width)));
-    workspaceRight=workspaceView.visible?(workspaceOnly?width:sideWidth+workspaceWidth):sideWidth;
-    layout.sidebar={0,Px(Header),sideWidth,height};
-    int contentLeft=workspaceOnly?sideWidth:workspaceRight;
+    const bool workspaceShown=workspaceView.visible&&!watchPanelVisible&&!chatsVisible;
+    sideWidth=Px(72);
+    workspaceOnly=workspaceShown&&width<Px(520);
+    watchOnly=watchPanelVisible&&width<Px(520);
+    chatsOnly=chatsVisible&&width<Px(520);
+    const bool panelOnly=workspaceOnly||watchOnly||chatsOnly;
+    const bool panelVisible=workspaceShown||watchPanelVisible||chatsVisible;
+    leftPanelRight=panelVisible?(panelOnly?width:sideWidth+Px(std::min(workspaceView.width,MaxLeftPanelWidth(width)))):sideWidth;
+    workspaceRight=workspaceShown?leftPanelRight:sideWidth;
+    watchPanelRight=watchPanelVisible?leftPanelRight:sideWidth;
+    chatsRight=chatsVisible?leftPanelRight:sideWidth;
+    int contentLeft=panelOnly?sideWidth:leftPanelRight;
     int available=width-contentLeft-2*Px(Space);
     int columnWidth=std::min(Px(880),available);
     int left=contentLeft+(width-contentLeft-columnWidth)/2;
@@ -302,51 +315,65 @@ void Layout(bool promptOnly=false) {
     layout.column={left,Px(Header),left+columnWidth,height-Px(Space)};
     layout.composer={left,height-Px(Space)-composerHeight,left+columnWidth,height-Px(Space)};
     layout.conversation={left,Px(Header),left+columnWidth,height};
-    if(promptOnly&&!resizingWorkspace&&EqualRect(&previousComposer,&layout.composer)&&EqualRect(&previousColumn,&layout.column))return;
-    const UINT layoutFlags=SWP_NOZORDER|SWP_NOACTIVATE|(resizingWorkspace?SWP_NOCOPYBITS:0);
-    if(workspaceView.visible&&(!promptOnly||resizingWorkspace)) {
+    if(promptOnly&&!resizingLeftPanel&&EqualRect(&previousComposer,&layout.composer)&&EqualRect(&previousColumn,&layout.column))return;
+    const UINT layoutFlags=SWP_NOZORDER|SWP_NOACTIVATE|(resizingLeftPanel?SWP_NOCOPYBITS:0);
+    if(workspaceShown&&(!promptOnly||resizingLeftPanel)) {
         SetWindowPos(workspacePicker,nullptr,workspaceRight-Px(44),Px(Header+6),Px(36),Px(36),layoutFlags);
         SetWindowPos(workspaceTree,nullptr,sideWidth+Px(4),Px(Header+48),workspaceRight-sideWidth-Px(8),
             std::max(1,height-Px(Header+48)),layoutFlags);
         if(!promptOnly)RefreshWorkspaceTree();
     }
+    if(chatsVisible&&(!promptOnly||resizingLeftPanel)) {
+        SetWindowPos(chatList,nullptr,sideWidth+Px(4),Px(Header+48),chatsRight-sideWidth-Px(8),
+            std::max(1,height-Px(Header+48)),layoutFlags);
+        if(!promptOnly)SendMessageW(chatList,LB_SETITEMHEIGHT,0,Px(32));
+    }
+    const HWND watchControls[]{watchIntervalInput,watchConditionInput,watchActionInput,watchRepeatButton,watchStartButton};
+    const int watchY[]{86,154,260,346,392};
+    const int watchHeights[]{34,72,72,34,34};
+    if(watchPanelVisible&&(!promptOnly||resizingLeftPanel)) {
+        for(size_t index=0;index<std::size(watchControls);++index) {
+            if(!promptOnly)SendMessageW(watchControls[index],WM_SETFONT,reinterpret_cast<WPARAM>(smallFont),FALSE);
+            SetWindowPos(watchControls[index],nullptr,sideWidth+Px(12),Px(Header+watchY[index]),
+                index==0?Px(96):watchPanelRight-sideWidth-Px(24),Px(watchHeights[index]),layoutFlags|(!promptOnly&&index==0?SWP_FRAMECHANGED:0));
+            if(!promptOnly&&index==0) {
+                const auto padding=SettingsFieldPadding(watchControls[index]);
+                SendMessageW(watchControls[index],EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(padding,padding));
+            }else if(!promptOnly&&index<=2)PadMultilineEdit(watchControls[index]);
+        }
+    }
     if(!promptOnly) {
-    // A 40 DIP icon button has 16 DIP clearance around its hover rectangle.
-    int iconLeft=sidebarWide?sideWidth-Px(56):(sideWidth-Px(40))/2;
-    MoveWindow(historyButton,0,Px(Header+72+56),Px(72),Px(56),TRUE);ShowWindow(historyButton,sidebarWide?SW_HIDE:SW_SHOW);
-    MoveWindow(historyList,Px(12),Px(Header+72+56+60),std::max(1,sideWidth-Px(24)),std::max(1,height-Px(Header+72+56+60+232)),TRUE);
-    ShowWindow(historyList,sidebarWide?SW_SHOW:SW_HIDE);
-    const bool showTree=workspaceView.visible&&!(workspaceOnly&&auxiliaryView);
+    MoveWindow(historyButton,0,Px(Header+56),sideWidth,Px(56),TRUE);
+    ShowWindow(chatList,chatsVisible?SW_SHOW:SW_HIDE);
+    const bool showTree=workspaceShown&&!(workspaceOnly&&auxiliaryView);
     ShowWindow(workspaceTree,showTree?SW_SHOW:SW_HIDE);
     ShowWindow(workspacePicker,showTree?SW_SHOW:SW_HIDE);
-    ShowWindow(input,workspaceOnly||auxiliaryView?SW_HIDE:SW_SHOW);
-    ShowWindow(sendButton,workspaceOnly||auxiliaryView?SW_HIDE:SW_SHOW);
-    if(workspaceOnly||auxiliaryView)ShowWindow(conversationScroll,SW_HIDE);
-    SetWindowTextW(historyButton,auxiliaryView?L"Back to chat":L"Chat history");
-    MoveWindow(workspaceButton,0,sidebarWide?height-Px(120):Px(Header+72+56*2),sideWidth,Px(56),TRUE);
-    MoveWindow(terminalButton,0,sidebarWide?height-Px(176):Px(Header+72+56*3),sideWidth,Px(56),TRUE);
-    MoveWindow(watchButton,0,sidebarWide?height-Px(232):Px(Header+72+56*4),sideWidth,Px(56),TRUE);
-    ShowWindow(workspaceButton,SW_SHOW);
-    MoveWindow(newButton,0,Px(Header+72),sideWidth,Px(56),TRUE);
-    MoveWindow(settingsButton,sidebarWide?iconLeft:0,height-Px(56),sidebarWide?Px(40):sideWidth,sidebarWide?Px(40):Px(56),TRUE);
-    MoveWindow(sidebarToggle,iconLeft,Px(Header+16),Px(40),Px(40),TRUE);
-    SetWindowTextW(sidebarToggle,workspaceView.visible?L"Close workspace":sidebarWide?L"Collapse sidebar":L"Expand sidebar");
+    ShowWindow(input,panelOnly||auxiliaryView?SW_HIDE:SW_SHOW);
+    ShowWindow(sendButton,panelOnly||auxiliaryView?SW_HIDE:SW_SHOW);
+    if(panelOnly||auxiliaryView)ShowWindow(conversationScroll,SW_HIDE);
+    SetWindowTextW(historyButton,chatsVisible?L"Close chats":L"Chats");
+    for(auto control:watchControls)ShowWindow(control,watchPanelVisible?SW_SHOW:SW_HIDE);
+    MoveWindow(workspaceButton,0,Px(Header+56*2),sideWidth,Px(56),TRUE);
+    MoveWindow(terminalButton,0,Px(Header+56*3),sideWidth,Px(56),TRUE);
+    MoveWindow(watchButton,0,Px(Header+56*4),sideWidth,Px(56),TRUE);
+    MoveWindow(newButton,0,Px(Header),sideWidth,Px(56),TRUE);
+    MoveWindow(settingsButton,0,height-Px(56),sideWidth,Px(56),TRUE);
     }
     SetWindowPos(conversationScroll,nullptr,layout.client.right-Px(18),layout.conversation.top,Px(16),
         std::max(1L,layout.conversation.bottom-layout.conversation.top),layoutFlags);
     int inputTop=layout.composer.top+attachmentHeight+(bodyHeight-inputHeight)/2;
     SetWindowPos(input,nullptr,left+Px(24),inputTop,inputWidth,inputHeight,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW);
     SetWindowPos(clearAttachmentsButton,nullptr,layout.composer.right-Px(48),layout.composer.top+Px(8),Px(32),Px(32),layoutFlags);
-    ShowWindow(clearAttachmentsButton,pendingAttachments.empty()||workspaceOnly||auxiliaryView?SW_HIDE:SW_SHOW);
+    ShowWindow(clearAttachmentsButton,pendingAttachments.empty()||panelOnly||auxiliaryView?SW_HIDE:SW_SHOW);
     SetWindowPos(sendButton,nullptr,layout.composer.right-Px(48),layout.composer.bottom-Px(48),Px(32),Px(32),layoutFlags);
     if(previewWindow) {
         if(previewActive)SetWindowPos(previewWindow,nullptr,contentLeft,Px(Header),width-contentLeft,height-Px(Header),layoutFlags);
-        ShowWindow(previewWindow,previewActive?SW_SHOW:SW_HIDE);
+        ShowWindow(previewWindow,previewActive&&!watchOnly?SW_SHOW:SW_HIDE);
     }
     if(terminalWindow) {
         int terminalLeft=contentLeft+(contentLeft==sideWidth?1:0);
         if(terminalActive)SetWindowPos(terminalWindow,nullptr,terminalLeft,Px(Header),width-terminalLeft,height-Px(Header),layoutFlags);
-        ShowWindow(terminalWindow,terminalActive?SW_SHOW:SW_HIDE);
+        ShowWindow(terminalWindow,terminalActive&&!watchOnly?SW_SHOW:SW_HIDE);
     }
     if(previousInput.right!=inputWidth||previousInput.bottom!=inputHeight) {
         RECT formatting{0,0,inputWidth,inputHeight};SendMessageW(input,EM_SETRECTNP,0,reinterpret_cast<LPARAM>(&formatting));
@@ -369,27 +396,17 @@ void Layout(bool promptOnly=false) {
     UpdateWorkspaceScrollbar();
     InvalidateRect(app,nullptr,FALSE);
 }
-bool HitWorkspaceDivider(POINT point) {
-    return workspaceView.visible&&!workspaceOnly&&MaxWorkspaceWidth(layout.client.right)>180&&
-        point.y>=Px(Header)&&point.y<layout.client.bottom&&std::abs(point.x-workspaceRight)<=Px(4);
+bool HitLeftPanelDivider(POINT point) {
+    return leftPanelRight>sideWidth&&!workspaceOnly&&!watchOnly&&!chatsOnly&&MaxLeftPanelWidth(layout.client.right)>180&&
+        point.y>=Px(Header)&&point.y<layout.client.bottom&&std::abs(point.x-leftPanelRight)<=Px(4);
 }
-void ResizeWorkspace(int x) {
-    int width=std::clamp(MulDiv(x-sideWidth-workspaceDragOffset,96,dpi),180,MaxWorkspaceWidth(layout.client.right));
-    if(Px(width)==workspaceRight-sideWidth)return;
+void ResizeLeftPanel(int x) {
+    int width=std::clamp(MulDiv(x-sideWidth-leftPanelDragOffset,96,dpi),180,MaxLeftPanelWidth(layout.client.right));
+    if(Px(width)==leftPanelRight-sideWidth)return;
     workspaceView.width=width;
     Layout(true);
     RECT affected{sideWidth,Px(Header),layout.client.right,layout.client.bottom};
     RedrawWindow(app,&affected,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_NOERASE|RDW_UPDATENOW);
-}
-void RefreshChats() {
-    if(!historyList)return;
-    hoveredChat=-1;pressedDeleteChat.clear();
-    SendMessageW(historyList,LB_RESETCONTENT,0,0);
-    for(size_t i=0;i<savedHistory.chats.size();++i) {
-        SendMessageW(historyList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(savedHistory.chats[i].title.c_str()));
-        if(savedHistory.chats[i].id==savedHistory.activeId)SendMessageW(historyList,LB_SETCURSEL,i,0);
-    }
-    InvalidateRect(historyList,nullptr,TRUE);
 }
 chat::SavedChat* ActiveChat() {
     auto item=std::find_if(savedHistory.chats.begin(),savedHistory.chats.end(),[](const auto& chat){return chat.id==savedHistory.activeId;});
@@ -429,6 +446,7 @@ void StyleWorkspaceTree() {
     TreeView_SetIndent(workspaceTree,Px(12));
     TreeView_SetItemHeight(workspaceTree,Px(24));
 }
+const wchar_t* DisclosureChevron(bool expanded) {return expanded?L"\uf282":L"\uf285";}
 int WorkspaceRowStart(const RECT& label) {
     return label.left-(workspaceIcons?Px(18):0)-static_cast<int>(TreeView_GetIndent(workspaceTree));
 }
@@ -461,7 +479,7 @@ LRESULT DrawWorkspaceTree(NMTVCUSTOMDRAW& draw) {
     if(file&&workspaceIcons)ImageList_Draw(workspaceIcons,data.iImage,dc,iconLeft,centerY-Px(9),ILD_TRANSPARENT);
     if(data.cChildren) {
         int x=rowStart+Px(7);
-        Text(dc,data.state&TVIS_EXPANDED?L"\uf282":L"\uf285",
+        Text(dc,DisclosureChevron((data.state&TVIS_EXPANDED)!=0),
             {x-Px(7),label.top,x+Px(7),label.bottom},captionIconFont,Muted,
             DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     }
@@ -501,7 +519,14 @@ void LoadWorkspaceChildren(HTREEITEM parent) {
         auto item=AddWorkspaceItem(parent,entry.name,entry.folder?WorkspaceFolderIcon:WorkspaceFileIcon,entry.expandable);
         if(item)workspaceNodes.emplace(item,WorkspaceNode{entry.path,!entry.expandable});
     }
-    if(error||entries.empty())AddWorkspaceItem(parent,error?L"Folder unavailable":L"Empty folder",WorkspaceFileIcon,false);
+    if(error)AddWorkspaceItem(parent,L"Folder unavailable",WorkspaceFileIcon,false);
+    else if(entries.empty()) {
+        if(!TreeView_GetParent(workspaceTree,parent))AddWorkspaceItem(parent,L"Empty folder",WorkspaceFileIcon,false);
+        else {
+            TVITEMW item{};item.hItem=parent;item.mask=TVIF_CHILDREN;item.cChildren=0;
+            TreeView_SetItem(workspaceTree,&item);
+        }
+    }
 }
 void RestoreWorkspaceExpansion(HTREEITEM item) {
     auto node=workspaceNodes.find(item);
@@ -517,7 +542,7 @@ void CaptureWorkspaceExpansion() {
 }
 void SaveInterfaceState(HWND window) {
     CaptureWorkspaceExpansion();
-    chat::SaveWindowState(configDirectory,window,sidebarExpanded,settingsLastTab,workspaceView);
+    chat::SaveWindowState(configDirectory,window,settingsLastTab,workspaceView);
 }
 void RefreshWorkspaceTree(bool reload) {
     if(!workspaceView.visible||!workspaceTree)return;
@@ -556,6 +581,8 @@ void RefreshWorkspaceTree(bool reload) {
     InvalidateRect(workspaceTree,nullptr,TRUE);
 }
 void ShowWorkspace(bool visible) {
+    watchPanelVisible=false;
+    chatsVisible=false;
     workspaceView.visible=visible;
     if(visible)RefreshWorkspaceTree(true);
     Layout();
@@ -585,7 +612,7 @@ void ShowTerminal(HWND owner) {
     try {
         auto directory=configDirectory;
         if(const auto item=ActiveChat())directory=item->workspace.empty()?chat::ChatWorkspace(configDirectory,item->id):item->workspace;
-        terminalActive=true;Layout();chat::OpenTerminalSession(terminalWindow,directory);SetFocus(terminalWindow);
+        chatsVisible=false;watchPanelVisible=false;terminalActive=true;Layout();chat::OpenTerminalSession(terminalWindow,directory,configDirectory);SetFocus(terminalWindow);
     }catch(const std::exception& error){ShowModalMessage(owner,chat::Wide(error.what()).c_str(),L"Terminal",MB_OK|MB_ICONERROR);}
 }
 void ChooseWorkspace(HWND owner) {
@@ -625,6 +652,19 @@ void ChooseWorkspace(HWND owner) {
         Layout();
     }catch(const std::exception& error){ShowModalMessage(owner,chat::Wide(error.what()).c_str(),L"Workspace",MB_OK|MB_ICONERROR);}
 }
+void RefreshChatList() {
+    if(!chatList||!chatsVisible)return;
+    auto top=SendMessageW(chatList,LB_GETTOPINDEX,0,0);
+    SendMessageW(chatList,WM_SETREDRAW,FALSE,0);
+    SendMessageW(chatList,LB_RESETCONTENT,0,0);
+    for(const auto& item:savedHistory.chats) {
+        auto index=SendMessageW(chatList,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(item.title.c_str()));
+        if(index>=0&&item.id==savedHistory.activeId)SendMessageW(chatList,LB_SETCURSEL,index,0);
+    }
+    if(top>0&&!savedHistory.chats.empty())SendMessageW(chatList,LB_SETTOPINDEX,std::min(static_cast<size_t>(top),savedHistory.chats.size()-1),0);
+    SendMessageW(chatList,WM_SETREDRAW,TRUE,0);
+    InvalidateRect(chatList,nullptr,TRUE);
+}
 void PersistChat() {
     try {
         if(savedHistory.activeId.empty()) {
@@ -637,13 +677,16 @@ void PersistChat() {
             std::replace(item.title.begin(),item.title.end(),L'\n',L' ');std::replace(item.title.begin(),item.title.end(),L'\r',L' ');
         }
         if(historyWritable)chat::SaveChatHistory(configDirectory,savedHistory);
-        RefreshChats();
+        RefreshChatList();
     }catch(const std::exception& error){historyError=chat::Wide(error.what());PostMessageW(app,WM_APP+2,0,0);}
 }
 void OpenChat(size_t index) {
     if(index>=savedHistory.chats.size())return;
     auto id=savedHistory.chats[index].id;
-    if(id==savedHistory.activeId)return;
+    if(id==savedHistory.activeId) {
+        if(chatsOnly){chatsVisible=false;workspaceView.visible=false;Layout();SetFocus(input);}
+        return;
+    }
     if(!CloseWorkspacePreview())return;
     terminalActive=false;
     StopWatch();
@@ -652,15 +695,9 @@ void OpenChat(size_t index) {
     for(const auto& item:savedHistory.chats)if(item.id==id) {
         messages=item.messages;apiHistory=item.context;restoringChat=true;SetWindowTextW(input,item.draft.c_str());restoringChat=false;break;
     }
-    textAnchor=textEnd={};savedHistory.activeId=id;scroll=1000000;PersistChat();Layout();SetFocus(input);
-}
-RECT ChatDeleteRect(RECT row) {return {row.right-Px(36),row.top+Px(2),row.right-Px(4),row.bottom-Px(2)};}
-int HistoryRowAt(HWND window,POINT point) {
-    RECT client{};GetClientRect(window,&client);if(!PtInRect(&client,point))return -1;
-    auto hit=SendMessageW(window,LB_ITEMFROMPOINT,0,MAKELPARAM(point.x,point.y));
-    int index=LOWORD(hit);RECT row{};
-    if(HIWORD(hit)||index>=static_cast<int>(savedHistory.chats.size())||SendMessageW(window,LB_GETITEMRECT,index,reinterpret_cast<LPARAM>(&row))==LB_ERR||!PtInRect(&row,point))return -1;
-    return index;
+    if(chatsOnly){chatsVisible=false;workspaceView.visible=false;}
+    textAnchor=textEnd={};savedHistory.activeId=id;scroll=1000000;PersistChat();Layout();
+    SetFocus(chatsVisible?chatList:input);
 }
 void DeleteChat(size_t index) {
     if(index>=savedHistory.chats.size())return;
@@ -681,44 +718,67 @@ void DeleteChat(size_t index) {
         if(active) {
             ++generation;streamingMessage.reset();currentPrompt.reset();activeStep.reset();pendingAttachments.clear();
             for(const auto& item:savedHistory.chats)if(item.id==savedHistory.activeId){messages=item.messages;apiHistory=item.context;restoringChat=true;SetWindowTextW(input,item.draft.c_str());restoringChat=false;break;}
-            textAnchor=textEnd={};scroll=1000000;SetFocus(input);
+            textAnchor=textEnd={};scroll=1000000;SetFocus(chatsVisible?chatList:input);
         }
-        RefreshChats();Layout();
+        RefreshChatList();Layout();
     }catch(const std::exception& error){ShowModalMessage(app,chat::Wide(error.what()).c_str(),L"Could not delete chat",MB_OK|MB_ICONERROR);}
 }
-LRESULT CALLBACK HistoryListProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR) {
-    POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
-    if(message==WM_MOUSEMOVE) {
-        TRACKMOUSEEVENT tracking{sizeof(tracking),TME_LEAVE,window,0};TrackMouseEvent(&tracking);
-        hoveredChat=HistoryRowAt(window,point);InvalidateRect(window,nullptr,FALSE);
-    }
-    if(message==WM_MOUSELEAVE){hoveredChat=-1;InvalidateRect(window,nullptr,FALSE);}
-    if(message==WM_LBUTTONDOWN||message==WM_LBUTTONDBLCLK) {
-        int index=HistoryRowAt(window,point);RECT row{};
-        if(index>=0){SendMessageW(window,LB_GETITEMRECT,index,reinterpret_cast<LPARAM>(&row));auto button=ChatDeleteRect(row);
-            if(PtInRect(&button,point)){pressedDeleteChat=savedHistory.chats[index].id;SetCapture(window);return 0;}
+void ToggleChatsPanel() {
+    if(!CloseWorkspacePreview())return;
+    terminalActive=false;
+    watchPanelVisible=false;
+    chatsVisible=!chatsVisible;
+    Layout();
+    RefreshChatList();
+    SetFocus(chatsVisible?chatList:IsWindowVisible(input)?input:workspaceTree);
+}
+LRESULT CALLBACK ChatListProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR) {
+    if(message==WM_LBUTTONUP&&chatsOnly) {
+        auto result=DefSubclassProc(window,message,wParam,lParam);
+        if(chatsOnly) {
+            auto index=SendMessageW(window,LB_ITEMFROMPOINT,0,lParam);
+            RECT row{};
+            POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+            if(!HIWORD(index)&&SendMessageW(window,LB_GETITEMRECT,LOWORD(index),reinterpret_cast<LPARAM>(&row))!=LB_ERR&&PtInRect(&row,point))
+                OpenChat(LOWORD(index));
         }
+        return result;
     }
-    if(message==WM_LBUTTONUP&&!pressedDeleteChat.empty()) {
-        auto id=pressedDeleteChat;pressedDeleteChat.clear();ReleaseCapture();
-        int index=HistoryRowAt(window,point);RECT row{};
-        if(index>=0&&savedHistory.chats[index].id==id){SendMessageW(window,LB_GETITEMRECT,index,reinterpret_cast<LPARAM>(&row));auto button=ChatDeleteRect(row);if(PtInRect(&button,point))DeleteChat(static_cast<size_t>(index));}
+    if(message==WM_KEYDOWN&&(wParam==VK_DELETE||wParam==VK_RETURN)) {
+        auto index=SendMessageW(window,LB_GETCURSEL,0,0);
+        if(index!=LB_ERR){if(wParam==VK_DELETE)DeleteChat(index);else OpenChat(index);}
         return 0;
     }
-    if(message==WM_CAPTURECHANGED)pressedDeleteChat.clear();
-    if(message==WM_SETCURSOR) {
-        POINT cursor{};GetCursorPos(&cursor);ScreenToClient(window,&cursor);int index=HistoryRowAt(window,cursor);RECT row{};
-        if(index>=0){SendMessageW(window,LB_GETITEMRECT,index,reinterpret_cast<LPARAM>(&row));auto button=ChatDeleteRect(row);if(PtInRect(&button,cursor)){SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}}
+    if(message==WM_CONTEXTMENU) {
+        POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        LRESULT index;
+        if(point.x==-1&&point.y==-1) {
+            index=SendMessageW(window,LB_GETCURSEL,0,0);
+            RECT row{};
+            if(index==LB_ERR||SendMessageW(window,LB_GETITEMRECT,index,reinterpret_cast<LPARAM>(&row))==LB_ERR)return 0;
+            point={row.left+Px(12),row.bottom};ClientToScreen(window,&point);
+        }else {
+            auto local=point;ScreenToClient(window,&local);
+            auto hit=SendMessageW(window,LB_ITEMFROMPOINT,0,MAKELPARAM(local.x,local.y));
+            if(HIWORD(hit))return 0;
+            index=LOWORD(hit);
+            RECT row{};
+            if(SendMessageW(window,LB_GETITEMRECT,index,reinterpret_cast<LPARAM>(&row))==LB_ERR||!PtInRect(&row,local))return 0;
+        }
+        auto menu=CreatePopupMenu();
+        AppendMenuW(menu,MF_STRING,1,L"Delete chat");
+        auto choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,app,nullptr);
+        DestroyMenu(menu);
+        if(choice==1)DeleteChat(static_cast<size_t>(index));
+        return 0;
     }
-    auto result=DefSubclassProc(window,message,wParam,lParam);
-    if(message==WM_MOUSEWHEEL||message==WM_VSCROLL){POINT cursor{};GetCursorPos(&cursor);ScreenToClient(window,&cursor);hoveredChat=HistoryRowAt(window,cursor);InvalidateRect(window,nullptr,FALSE);}
-    if(message==WM_NCDESTROY)RemoveWindowSubclass(window,HistoryListProc,1);
-    return result;
+    return DefSubclassProc(window,message,wParam,lParam);
 }
 void Reset() {
     if(!CloseWorkspacePreview())return;
     terminalActive=false;
-    if(workspaceOnly)workspaceView.visible=false;
+    watchPanelVisible=false;
+    if(workspaceOnly||chatsOnly){workspaceView.visible=false;chatsVisible=false;}
     StopWatch();
     if(busy)StopAgent();else PersistChat();
     worker->Cancel();++generation;busy=false;streamingMessage.reset();currentPrompt.reset();activeStep.reset();messages.clear();apiHistory.clear();textAnchor=textEnd={};scroll=0;
@@ -1396,8 +1456,9 @@ LRESULT CALLBACK SettingsPageProc(HWND window,UINT message,WPARAM wParam,LPARAM 
 constexpr int WatchSettingsTab=120;
 constexpr int WatchIntervalField=601;
 constexpr int ToolAccessTab=121;
+constexpr int TerminalSettingsTab=122,TerminalEnvironmentField=801,TerminalFontField=802;
 constexpr int PowerShellAccess=701,ComputerAccess=702,McpAccess=703;
-constexpr int SettingsTabs[]={105,106,107,110,WatchSettingsTab,ToolAccessTab};
+constexpr int SettingsTabs[]={105,106,107,110,WatchSettingsTab,ToolAccessTab,TerminalSettingsTab};
 const wchar_t* SettingsTabLabel(int id) {
     switch(id) {
     case 105:return L"Provider";
@@ -1405,6 +1466,7 @@ const wchar_t* SettingsTabLabel(int id) {
     case 107:return L"Computer Control";
     case 110:return L"System Prompt";
     case WatchSettingsTab:return L"Watch Mode";
+    case TerminalSettingsTab:return L"Terminal";
     default:return L"Tool Access";
     }
 }
@@ -1421,7 +1483,7 @@ INT_PTR CALLBACK WatchSettingsProc(HWND window,UINT message,WPARAM,LPARAM) {
     control(L"STATIC",L"Screenshot interval (seconds)",0,0,24,592,24);
     auto interval=control(L"EDIT",std::to_wstring(config.watchIntervalSeconds).c_str(),WS_TABSTOP|ES_NUMBER|ES_AUTOHSCROLL,WatchIntervalField,56,100,32);
     SendMessageW(interval,EM_SETLIMITTEXT,4,0);
-    control(L"STATIC",L"Watch mode sends screenshots of your desktop to the configured model. Enable it in the sidebar, send a task, then switch to the app you want it to watch. Press Ctrl+Alt+F8 to stop.",0,0,108,592,96);
+    control(L"STATIC",L"Watch mode sends desktop screenshots to the configured model. Open Watch mode in the sidebar to set a condition and action. Press Ctrl+Alt+F8 to stop.",0,0,108,592,96);
     control(L"BUTTON",L"Save",WS_TABSTOP,IDOK,420,100,36);
     control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,464,96,36);
     return TRUE;
@@ -1451,17 +1513,45 @@ INT_PTR CALLBACK ToolAccessSettingsProc(HWND window,UINT message,WPARAM,LPARAM) 
     control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,464,96,36);
     return TRUE;
 }
+INT_PTR CALLBACK TerminalSettingsProc(HWND window,UINT message,WPARAM,LPARAM) {
+    if(message!=WM_INITDIALOG)return FALSE;
+    auto scale=[&](int n){return MulDiv(n,GetDpiForWindow(window),96);};
+    auto control=[&](const wchar_t* type,const wchar_t* text,DWORD style,int id,int y,int width,int height) {
+        auto child=CreateWindowW(type,text,WS_CHILD|WS_VISIBLE|style,scale(24),scale(y),scale(width),scale(height),
+            window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
+        SendMessageW(child,WM_SETFONT,reinterpret_cast<WPARAM>(bodyFont),TRUE);
+        return child;
+    };
+    control(L"STATIC",L"Terminal text size (8–32)",0,0,24,592,24);
+    auto font=control(L"EDIT",std::to_wstring(chat::DefaultTerminalFontSize).c_str(),
+        WS_TABSTOP|ES_NUMBER|ES_AUTOHSCROLL,TerminalFontField,55,100,32);
+    SendMessageW(font,EM_SETLIMITTEXT,2,0);
+    control(L"STATIC",L"PowerShell environment",0,0,109,592,24);
+    control(L"STATIC",L"Enter one NAME=value per line. Changes apply when a new terminal session starts.",0,0,140,592,48);
+    auto editor=control(L"EDIT",L"",WS_TABSTOP|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN,
+        TerminalEnvironmentField,191,592,211);
+    SendMessageW(editor,EM_SETLIMITTEXT,32767,0);
+    try {
+        auto settings=chat::LoadTerminalSettings(configDirectory);
+        SetWindowTextW(editor,NormalizeLineBreaks(settings.environment,true).c_str());
+        SetWindowTextW(font,std::to_wstring(settings.fontSize).c_str());
+    }
+    catch(...) {control(L"STATIC",L"Could not read the saved terminal environment.",0,0,410,592,24);}
+    control(L"BUTTON",L"Save",WS_TABSTOP,IDOK,420,100,36);
+    control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,464,96,36);
+    return TRUE;
+}
 struct SettingsTabsState {
-    HWND provider=nullptr,mcp=nullptr,computer=nullptr,prompt=nullptr,watch=nullptr,tools=nullptr;
+    HWND provider=nullptr,mcp=nullptr,computer=nullptr,prompt=nullptr,watch=nullptr,tools=nullptr,terminal=nullptr;
     int selected=105;
     std::wstring url,key,model,mcpText,modelTurns,toolCalls,systemPrompt,authHeader,modelsUrl,tokenLimitField;
     bool streamUsage=true;
-    std::wstring watchInterval;
+    std::wstring watchInterval,terminalEnvironment,terminalFontSize;
     chat::ToolAccess toolAccess;
 };
 void SelectSettingsTab(HWND window,SettingsTabsState& state,size_t selected) {
-    const HWND pages[]={state.provider,state.mcp,state.computer,state.prompt,state.watch,state.tools};
-    const int fields[]={101,201,401,501,WatchIntervalField,PowerShellAccess};
+    const HWND pages[]={state.provider,state.mcp,state.computer,state.prompt,state.watch,state.tools,state.terminal};
+    const int fields[]={101,201,401,501,WatchIntervalField,PowerShellAccess,TerminalFontField};
     state.selected=SettingsTabs[selected];
     for(size_t index=0;index<std::size(SettingsTabs);++index) {
         ShowWindow(pages[index],index==selected?SW_SHOW:SW_HIDE);
@@ -1559,7 +1649,10 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
         state->provider=page(ProviderSettingsProc);state->mcp=page(McpSettingsProc);state->computer=page(ComputerSettingsProc);state->prompt=page(SystemPromptSettingsProc);
         state->watch=page(WatchSettingsProc);
         state->tools=page(ToolAccessSettingsProc);
-        if(!state->provider||!state->mcp||!state->computer||!state->prompt||!state->watch||!state->tools){EndDialog(window,IDCANCEL);return TRUE;}
+        state->terminal=page(TerminalSettingsProc);
+        if(!state->provider||!state->mcp||!state->computer||!state->prompt||!state->watch||!state->tools||!state->terminal){EndDialog(window,IDCANCEL);return TRUE;}
+        state->terminalEnvironment=ControlText(state->terminal,TerminalEnvironmentField);
+        state->terminalFontSize=ControlText(state->terminal,TerminalFontField);
         state->url=ControlText(state->provider,101);state->key=ControlText(state->provider,102);state->model=ControlText(state->provider,103);state->mcpText=ControlText(state->mcp,201);
         state->tokenLimitField=ControlText(state->provider,113);state->streamUsage=IsDlgButtonChecked(state->provider,114)==BST_CHECKED;
         state->authHeader=ControlText(state->provider,111);state->modelsUrl=ControlText(state->provider,112);
@@ -1583,12 +1676,19 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
         if(id==IDCANCEL){EndDialog(window,IDCANCEL);return TRUE;}
         if(id==IDOK) {
             try {
+                auto terminalEnvironment=ControlText(state->terminal,TerminalEnvironmentField);
+                auto terminalFontSize=ControlText(state->terminal,TerminalFontField);
+                const bool terminalChanged=terminalEnvironment!=state->terminalEnvironment||terminalFontSize!=state->terminalFontSize;
+                if(terminalChanged)chat::ParseTerminalEnvironment(terminalEnvironment);
                 auto url=ControlText(state->provider,101),key=ControlText(state->provider,102),model=ControlText(state->provider,103),mcpText=ControlText(state->mcp,201);
                 auto modelTurns=ControlText(state->provider,108),toolCalls=ControlText(state->provider,109);
                 auto limit=[&](const std::wstring& text,int maximum,const char* error){
                     if(text.empty()||text.size()>4||text.find_first_not_of(L"0123456789")!=text.npos)throw std::runtime_error(error);
                     int value=std::stoi(text);if(value<1||value>maximum)throw std::runtime_error(error);return value;
                 };
+                constexpr char fontError[]="Terminal text size must be between 8 and 32.";
+                auto fontSize=limit(terminalFontSize,chat::MaxTerminalFontSize,fontError);
+                if(fontSize<chat::MinTerminalFontSize)throw std::runtime_error(fontError);
                 int turns=limit(modelTurns,100,"Maximum model turns must be between 1 and 100.");
                 int calls=limit(toolCalls,1000,"Maximum tool calls must be between 1 and 1000.");
                 auto watchInterval=ControlText(state->watch,WatchIntervalField);
@@ -1607,9 +1707,14 @@ INT_PTR CALLBACK SettingsTabsProc(HWND window,UINT message,WPARAM wParam,LPARAM 
                 config.toolAccess=ReadToolAccess(state->tools);
                 const bool accessChanged=!(config.toolAccess==state->toolAccess);
                 if(accessChanged||providerChanged||config.keepAwake!=keepAwakeEnabled||state->selected==105)chat::SaveConfig(configDirectory,config);
-                if(accessChanged&&busy)StopAgent();
+                if(accessChanged&&watchEnabled&&(busy||!config.toolAccess.computer))StopWatch();
+                else if(accessChanged&&busy)StopAgent();
                 auto mcpState=reinterpret_cast<McpEditorState*>(GetWindowLongPtrW(state->mcp,DWLP_USER));
                 if(mcpText!=state->mcpText||mcpState->environmentChanged||state->selected==106)chat::SaveMcpConfig(configDirectory,mcp);
+                if(terminalChanged) {
+                    chat::SaveTerminalSettings(configDirectory,{NormalizeLineBreaks(terminalEnvironment,false),fontSize});
+                    chat::SetTerminalFontSize(terminalWindow,fontSize);
+                }
                 ConfigureKeepAwake(app,config.keepAwake);
                 EndDialog(window,IDOK);
             }catch(const std::exception& error){ShowModalMessage(window,chat::Wide(error.what()).c_str(),L"Could not save settings",MB_OK|MB_ICONERROR);}
@@ -1654,15 +1759,14 @@ void AttachFiles(const std::vector<std::filesystem::path>& paths) {
     if(!errors.empty())ShowModalMessage(app,errors.c_str(),L"Attachments",MB_OK|MB_ICONINFORMATION);
 }
 void Send() {
-    if(busy)return;
+    if(busy||watchEnabled)return;
     int length=GetWindowTextLengthW(input);std::wstring value(length+1,L'\0');
     GetWindowTextW(input,value.data(),length+1);value.resize(length);
     auto first=value.find_first_not_of(L" \t\r\n");if(first==value.npos&&pendingAttachments.empty())return;
-    if(watchEnabled&&first==value.npos)return;
     auto item=ActiveChat();
     auto workspace=item?item->workspace:std::filesystem::path{};
     std::error_code workspaceError;
-    if(!watchEnabled&&!workspace.empty()&&!std::filesystem::is_directory(workspace,workspaceError)) {
+    if(!workspace.empty()&&!std::filesystem::is_directory(workspace,workspaceError)) {
         ShowModalMessage(app,L"The selected workspace is unavailable. Open Workspace and choose another folder.",L"Workspace",MB_OK|MB_ICONERROR);
         return;
     }
@@ -1674,13 +1778,6 @@ void Send() {
     if(!request.attachments.empty())display+=(display.empty()?L"":L"\n\n")+std::wstring(L"Attached: ")+chat::AttachmentNames(request.attachments);
     currentPrompt=messages.size();messages.push_back({L"user",display});PromptActivity(L"Preparing request");
     apiHistory.push_back(std::move(request));SetWindowTextW(input,L"");streamingMessage.reset();scroll=1000000;
-    if(watchEnabled) {
-        watchGoal=std::move(value);
-        PromptActivity(L"Waiting for first screenshot");
-        SetTimer(app,WatchTimer,watchIntervalMs,nullptr);
-        PersistChat();InvalidateRect(app,nullptr,FALSE);
-        return;
-    }
     busy=true;
     promptRunStarted=GetTickCount64();
     PersistChat();
@@ -1733,18 +1830,40 @@ void StopWatch(bool log) {
     watchGoal.clear();
     KillTimer(app,WatchTimer);
     UnregisterHotKey(app,WatchStopHotkey);
-    SetWindowTextW(watchButton,L"Watch mode");InvalidateRect(watchButton,nullptr,FALSE);
+    SetWindowTextW(watchStartButton,L"Start watching");
+    for(auto control:{watchIntervalInput,watchConditionInput,watchActionInput,watchRepeatButton})EnableWindow(control,TRUE);
+    SetWindowTextW(sendButton,L"Send message");
+    InvalidateRect(watchButton,nullptr,FALSE);InvalidateRect(watchStartButton,nullptr,FALSE);
     if(busy)StopAgent();
     if(currentPrompt){PromptActivity(L"Watch mode stopped");currentPrompt.reset();}
     if(log)AddWatchLog(L"Watch mode stopped.");
 }
-void ToggleWatch() {
+void ShowWatchPanel(bool visible) {
+    if(visible)chatsVisible=false;
+    watchPanelVisible=visible;
+    if(visible&&GetWindowTextLengthW(watchIntervalInput)==0) {
+        int seconds=15;
+        try{seconds=chat::LoadConfig(configDirectory).watchIntervalSeconds;}catch(...){}
+        SetWindowTextW(watchIntervalInput,std::to_wstring(seconds).c_str());
+    }
+    Layout();
+    SetFocus(visible?(watchEnabled?watchStartButton:watchConditionInput):watchButton);
+}
+void StartWatchFromPanel() {
     if(watchEnabled){StopWatch();return;}
     if(busy){ShowModalMessage(app,L"Finish or stop the current request before starting Watch mode.",L"Watch mode",MB_OK);return;}
+    auto interval=ControlText(app,WatchPanelInterval);
+    auto condition=ControlText(app,WatchPanelCondition),action=ControlText(app,WatchPanelAction);
     try {
         const auto config=chat::LoadConfig(configDirectory);
         if(!config.toolAccess.computer)throw std::runtime_error("Watch mode requires Computer access in Settings > Tool Access.");
-        watchIntervalMs=static_cast<UINT>(config.watchIntervalSeconds)*1000;
+        if(interval.empty()||interval.size()>4||interval.find_first_not_of(L"0123456789")!=interval.npos)
+            throw std::runtime_error("Enter a screenshot interval from 1 to 3600 seconds.");
+        int seconds=std::stoi(interval);
+        if(seconds<1||seconds>3600)throw std::runtime_error("Enter a screenshot interval from 1 to 3600 seconds.");
+        if(condition.find_first_not_of(L" \r\n\t")==condition.npos||action.find_first_not_of(L" \r\n\t")==action.npos)
+            throw std::runtime_error("Enter both a condition and an action.");
+        watchIntervalMs=static_cast<UINT>(seconds)*1000;
     }
     catch(const std::exception& error){ShowModalMessage(app,chat::Wide(error.what()).c_str(),L"Watch mode",MB_OK|MB_ICONERROR);return;}
     if(!RegisterHotKey(app,WatchStopHotkey,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F8)) {
@@ -1752,9 +1871,18 @@ void ToggleWatch() {
         return;
     }
     watchEnabled=true;
-    SetWindowTextW(watchButton,L"Stop watch mode");InvalidateRect(watchButton,nullptr,FALSE);
-    AddWatchLog(L"Watch mode enabled. Send a task, then switch to the app you want to watch. Press Ctrl+Alt+F8 to stop.");
-    SetFocus(input);
+    watchGoal=L"Condition:\n"+condition+L"\n\nAction when the condition is met:\n"+action;
+    promptUsage={};promptRunStarted=0;
+    currentPrompt=messages.size();
+    auto summary=watchGoal+(watchRepeat?L"\n\nRepeat until stopped":L"\n\nRun once");
+    messages.push_back({L"user",std::move(summary)});
+    apiHistory.push_back({L"user",watchGoal});
+    PromptActivity(L"Waiting for first screenshot");
+    SetWindowTextW(watchStartButton,L"Stop watching");
+    SetWindowTextW(sendButton,L"Stop watch mode");
+    for(auto control:{watchIntervalInput,watchConditionInput,watchActionInput,watchRepeatButton})EnableWindow(control,FALSE);
+    SetTimer(app,WatchTimer,watchIntervalMs,nullptr);
+    scroll=1000000;PersistChat();InvalidateRect(app,nullptr,FALSE);
 }
 void RunWatchCycle() {
     if(!watchEnabled||watchGoal.empty()||busy||!IsWindowEnabled(app))return;
@@ -2007,9 +2135,10 @@ int UserImagePreviews(HDC dc,const std::wstring& text,RECT rect,bool paint) {
     return y-rect.top;
 }
 constexpr int StepDetailPadding=8;
+constexpr int StepLabelInset=30;
 int MessageHeight(HDC dc,const chat::Message& message,int width) {
     if(message.role==L"tool_display")
-        return Px(28)+(message.stepExpanded?2*Px(StepDetailPadding)+ResponseText(dc,message.text,{Px(24),0,width,0},false,Muted,false):0);
+        return Px(28)+(message.stepExpanded?2*Px(StepDetailPadding)+ResponseText(dc,message.text,{Px(StepLabelInset),0,width,0},false,Muted,false):0);
     bool user=message.role==L"user";
     int textWidth=user?width*3/4-Px(32):width;
     if(!user)return ResponseText(dc,message.text,{0,0,textWidth,0},false,Ink,message.role==L"assistant"||message.role==L"streaming"||message.role==L"partial");
@@ -2024,7 +2153,7 @@ struct ChatItem {
     bool header=false, divider=false;
 };
 int ActivityHeader(HDC dc,const std::wstring& activity,RECT rect,bool paint) {
-    auto details=activity;
+    auto details=NormalizeLineBreaks(activity,false);
     std::wstring total;
     constexpr wchar_t completed[]=L"Complete \u00b7 ";
     if(details.rfind(completed,0)==0)details.erase(0,std::size(completed)-1);
@@ -2036,6 +2165,8 @@ int ActivityHeader(HDC dc,const std::wstring& activity,RECT rect,bool paint) {
         if(end==details.npos)details.erase(start);
         else details.erase(start,end-start+(start?0:1));
     }
+    for(size_t newline=details.find(L'\n');newline!=details.npos;newline=details.find(L'\n',newline+3))
+        details.replace(newline,1,L" \u00b7 ");
     SelectObject(dc,smallFont);
     RECT stats{rect.left+Px(12),rect.top+Px(8),rect.right-Px(12),rect.top+Px(8)};
     int totalWidth=0;
@@ -2136,16 +2267,30 @@ void Paint(HDC dc) {
     Text(dc,L"\uf264",{Px(Space),0,Px(Space+24),Px(Header)},navIconFont,Ink,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     Line(dc,0,Px(Header)-1,r.client.right,Px(Header)-1);
     Line(dc,sideWidth,Px(Header),sideWidth,r.client.bottom);
-    int sectionTop=Px(Header+72+56+32);
-    if(sidebarWide)Text(dc,L"CHAT HISTORY",{Px(24),sectionTop,sideWidth-Px(24),sectionTop+Px(20)},labelFont,Muted,DT_SINGLELINE|DT_NOPREFIX);
-    if(workspaceView.visible&&!(workspaceOnly&&(previewActive||terminalActive))) {
+    if(chatsVisible) {
+        Text(dc,L"CHATS",{sideWidth+Px(12),Px(Header),chatsRight-Px(12),Px(Header+48)},
+            labelFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+        Line(dc,sideWidth,Px(Header+48)-1,chatsRight,Px(Header+48)-1);
+    }else if(watchPanelVisible) {
+        auto left=sideWidth+Px(12),right=watchPanelRight-Px(12);
+        Text(dc,L"WATCH MODE",{left,Px(Header),right,Px(Header+48)},labelFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+        Line(dc,sideWidth,Px(Header+48)-1,watchPanelRight,Px(Header+48)-1);
+        const wchar_t* labels[]{L"Screenshot interval (seconds)",L"Condition to watch for",L"Action when the condition is met"};
+        const int positions[]{60,128,234};
+        for(size_t i=0;i<std::size(labels);++i)
+            Text(dc,labels[i],{left,Px(Header+positions[i]),right,Px(Header+positions[i]+24)},smallFont,Ink,
+                DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        Text(dc,watchEnabled?L"Watching the desktop. Ctrl+Alt+F8 stops.":L"Desktop screenshots are sent to the model.",
+            {left,Px(Header+438),right,Px(Header+486)},smallFont,Muted);
+    }else if(workspaceView.visible&&!(workspaceOnly&&(previewActive||terminalActive))) {
         Fill(dc,{sideWidth+1,Px(Header),workspaceRight,r.client.bottom},Background);
         Text(dc,L"WORKSPACE",{sideWidth+Px(12),Px(Header),workspaceRight-Px(48),Px(Header+48)},
             labelFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
         Line(dc,sideWidth,Px(Header+48)-1,workspaceRight,Px(Header+48)-1);
-        if(!workspaceOnly)Line(dc,workspaceRight-1,Px(Header),workspaceRight-1,r.client.bottom,resizingWorkspace?Muted:Border);
     }
-    if(workspaceOnly||previewActive||terminalActive)return;
+    if(leftPanelRight>sideWidth&&!workspaceOnly&&!watchOnly&&!chatsOnly)
+        Line(dc,leftPanelRight-1,Px(Header),leftPanelRight-1,r.client.bottom,resizingLeftPanel?Muted:Border);
+    if(workspaceOnly||watchOnly||chatsOnly||previewActive||terminalActive)return;
     SaveDC(dc);IntersectClipRect(dc,r.conversation.left,r.conversation.top,r.conversation.right,r.conversation.bottom);
     int width=r.column.right-r.column.left;
     auto items=ChatItems(dc,width);
@@ -2197,13 +2342,13 @@ void Paint(HDC dc) {
                 label.resize(label.size()-completedLength);
             constexpr UINT flags=DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX;
             int textTop=top+Px(4);
-            Text(dc,message.stepExpanded?L"\uf229":L"\uf231",{left+Px(8),textTop,left+Px(24),row.bottom},captionIconFont,Muted,flags);
+            Text(dc,DisclosureChevron(message.stepExpanded),{left+Px(8),textTop,left+Px(24),row.bottom},captionIconFont,Muted,flags);
             SelectObject(dc,smallFont);SIZE extent{};
             GetTextExtentPoint32W(dc,usage.c_str(),static_cast<int>(usage.size()),&extent);
-            int usageLeft=std::max(left+Px(24),static_cast<int>(row.right)-Px(10)-static_cast<int>(extent.cx));
-            Text(dc,label,{left+Px(24),textTop,usageLeft-Px(8),row.bottom},stepFont,Ink,flags);
+            int usageLeft=std::max(left+Px(StepLabelInset),static_cast<int>(row.right)-Px(10)-static_cast<int>(extent.cx));
+            Text(dc,label,{left+Px(StepLabelInset),textTop,usageLeft-Px(8),row.bottom},stepFont,Ink,flags);
             Text(dc,usage,{usageLeft,textTop,row.right-Px(10),row.bottom},smallFont,Muted,flags);
-            if(message.stepExpanded)ResponseText(dc,message.text,{left+Px(24),row.bottom+Px(StepDetailPadding),r.column.right,y+height-Px(StepDetailPadding)},true,Muted,false);
+            if(message.stepExpanded)ResponseText(dc,message.text,{left+Px(StepLabelInset),row.bottom+Px(StepDetailPadding),r.column.right,y+height-Px(StepDetailPadding)},true,Muted,false);
         } else if(user) {
             RECT textRect{left+padding,y+topPadding,r.column.right-padding,y+topPadding};SelectObject(dc,bodyFont);
             DrawTextW(dc,message.text.c_str(),-1,&textRect,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
@@ -2230,32 +2375,34 @@ void DrawButton(const DRAWITEMSTRUCT& item) {
     bool watch=item.CtlID==14;
     bool picker=item.CtlID==15;
     bool terminal=item.CtlID==25;
-    bool toggle=item.CtlID==4||item.CtlID==2;
+    bool watchControl=item.CtlID==WatchPanelStart||item.CtlID==WatchPanelRepeat;
+    bool settings=item.CtlID==2;
     bool send=item.CtlID==5,clearAttachments=item.CtlID==6;
     bool modal=GetPropW(GetParent(item.hwndItem),L"ModalOriginalProc")!=nullptr;
-    COLORREF background=(send||clearAttachments)?Surface:toggle||picker?Background:caption?(modal?ModalHeader:RGB(28,28,28)):Panel;
-    if(watch&&watchEnabled)background=RGB(39,69,58);
-    if(item.CtlID==8&&workspaceView.visible)background=Surface;
+    COLORREF background=(send||clearAttachments)?Surface:settings||picker?Background:caption?(modal?ModalHeader:RGB(28,28,28)):Panel;
+    if(watch&&(watchEnabled||watchPanelVisible))background=watchEnabled?RGB(39,69,58):Surface;
+    if((item.CtlID==8&&workspaceRight>sideWidth)||(item.CtlID==9&&chatsVisible))background=Surface;
     if(terminal&&terminalActive)background=Surface;
     if(hover||pressed)background=item.CtlID==12?RGB(196,43,28):(pressed?RGB(62,62,62):RGB(47,47,47));
     if((send||clearAttachments)&&!hover&&!pressed&&composerBackdropBrush) {
         AlignComposerBrush(dc,item.hwndItem);FillRect(dc,&rect,composerBackdropBrush);
     }else Fill(dc,rect,background);
-    if(clearAttachments) {
+    if(watchControl) {
+        wchar_t captionText[64]{};GetWindowTextW(item.hwndItem,captionText,static_cast<int>(std::size(captionText)));
+        Text(dc,captionText,rect,smallFont,(item.itemState&ODS_DISABLED)?Muted:Ink,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
+    }else if(clearAttachments) {
         Text(dc,L"\uf659",rect,captionIconFont,Ink,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     } else if(send) {
         // stop-fill, send-fill
-        Text(dc,busy?L"\uf592":L"\uf6b9",rect,navIconFont,Ink,
+        Text(dc,busy||watchEnabled?L"\uf592":L"\uf6b9",rect,navIconFont,Ink,
             DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
-    } else if(toggle) {
-        Text(dc,item.CtlID==2?L"\uf3e5":L"\uf45d",rect,navIconFont,Ink,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
+    } else if(settings) {
+        Text(dc,L"\uf3e5",rect,navIconFont,Ink,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     } else if(!caption) {
-        RECT icon=sidebarWide?RECT{Px(Space),0,Px(Space+20),rect.bottom}:rect;
         // folder-plus, folder, terminal, eye, chat, plus-lg
         const wchar_t* glyph=picker?L"\uf3d3":item.CtlID==8?L"\uf3d7":terminal?L"\uf5c3":
             watch?L"\uf341":item.CtlID==9?L"\uf264":L"\uf64d";
-        Text(dc,glyph,icon,navIconFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
-        if(sidebarWide&&!picker)Text(dc,watch?(watchEnabled?L"Stop watch mode":L"Watch mode"):item.CtlID==8?L"Workspace":terminal?L"Terminal":L"New chat",{Px(Space+32),0,rect.right-Px(Space),rect.bottom},bodyFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+        Text(dc,glyph,rect,navIconFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
         if(!picker) {
             Line(dc,rect.left,rect.bottom-1,rect.right,rect.bottom-1,Border);
             Line(dc,rect.right-1,rect.top,rect.right-1,rect.bottom,Border);
@@ -2265,7 +2412,7 @@ void DrawButton(const DRAWITEMSTRUCT& item) {
         Text(dc,glyph,rect,captionIconFont,Ink,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     }
     if(caption)Line(dc,rect.left,rect.bottom-1,rect.right,rect.bottom-1,Border);
-    if(!toggle&&(item.itemState&ODS_FOCUS)){RECT focus=rect;InflateRect(&focus,-Px(4),-Px(4));DrawFocusRect(dc,&focus);}
+    if(!settings&&(item.itemState&ODS_FOCUS)){RECT focus=rect;InflateRect(&focus,-Px(4),-Px(4));DrawFocusRect(dc,&focus);}
 }
 LRESULT CALLBACK ModalChromeProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
     auto original=reinterpret_cast<WNDPROC>(GetPropW(window,L"ModalOriginalProc"));
@@ -2832,13 +2979,70 @@ void MoveFileDragPreview(HWND& popup,const std::filesystem::path& path,POINT poi
     }
     SetWindowPos(popup,HWND_TOPMOST,x,y,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_SHOWWINDOW);
 }
-enum class FileDropTarget {None,Chat,Terminal};
+std::filesystem::path WorkspaceFolderAt(POINT screenPoint) {
+    if(!IsWindowVisible(workspaceTree)||workspaceTreeRoot.empty())return {};
+    auto client=screenPoint;ScreenToClient(app,&client);
+    const RECT pane{sideWidth,Px(Header),workspaceRight,layout.client.bottom};
+    if(!PtInRect(&pane,client))return {};
+    TVHITTESTINFO hit{};hit.pt=screenPoint;ScreenToClient(workspaceTree,&hit.pt);
+    auto item=TreeView_HitTest(workspaceTree,&hit);
+    auto entry=workspaceNodes.find(item);
+    if(entry==workspaceNodes.end())return workspaceTreeRoot;
+    auto path=entry->second.path;
+    if(path==workspaceTreeRoot)return path;
+    auto attributes=GetFileAttributesW(path.c_str());
+    if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY)&&!(attributes&FILE_ATTRIBUTE_REPARSE_POINT))
+        return path;
+    return path.parent_path();
+}
+std::vector<std::filesystem::path> DroppedPaths(HDROP drop) {
+    std::vector<std::filesystem::path> paths;
+    const auto count=DragQueryFileW(drop,0xffffffff,nullptr,0);
+    for(UINT i=0;i<count;++i) {
+        auto length=DragQueryFileW(drop,i,nullptr,0);
+        std::wstring path(static_cast<size_t>(length)+1,L'\0');
+        if(DragQueryFileW(drop,i,path.data(),length+1)){path.resize(length);paths.emplace_back(std::move(path));}
+    }
+    return paths;
+}
+void DropIntoWorkspace(const std::filesystem::path& folder,const std::vector<std::filesystem::path>& paths,bool move) {
+    std::wstring errors;
+    bool changed=false;
+    for(const auto& source:paths) {
+        auto destination=folder/source.filename();
+        if(_wcsicmp(source.c_str(),destination.c_str())==0)continue;
+        std::error_code error;
+        bool success=false;
+        if(std::filesystem::is_regular_file(source,error)) {
+            success=move?MoveFileExW(source.c_str(),destination.c_str(),MOVEFILE_WRITE_THROUGH)!=FALSE:
+                std::filesystem::copy_file(source,destination,std::filesystem::copy_options::none,error);
+        }
+        if(success) {
+            changed=true;
+            if(move&&previewDocument&&previewDocument->path==source)previewDocument->path=destination;
+        }else {
+            std::error_code existsError;
+            const bool exists=std::filesystem::exists(destination,existsError);
+            errors+=source.filename().wstring()+(exists?L" already exists in this folder.\n":L" could not be added.\n");
+        }
+    }
+    if(changed) {
+        if(workspaceView.expanded.insert(folder).second)SetTimer(app,WindowPlacementTimer,350,nullptr);
+        RefreshWorkspaceTree(true);
+        auto item=std::find_if(workspaceNodes.begin(),workspaceNodes.end(),[&](const auto& node){return node.second.path==folder;});
+        if(item!=workspaceNodes.end())TreeView_Expand(workspaceTree,item->first,TVE_EXPAND);
+    }
+    if(!errors.empty())ShowModalMessage(app,errors.c_str(),L"Workspace files",MB_OK|MB_ICONINFORMATION);
+}
+enum class FileDropTarget {None,Chat,Terminal,Workspace};
 FileDropTarget WorkspaceDropTarget(POINT screenPoint) {
     auto hit=WindowFromPoint(screenPoint);
     if(terminalActive&&terminalWindow&&hit==terminalWindow)return FileDropTarget::Terminal;
-    if(previewActive||terminalActive||workspaceOnly||!(hit==app||IsChild(app,hit)))return FileDropTarget::None;
+    if(!(hit==app||IsChild(app,hit)))return FileDropTarget::None;
+    if(!WorkspaceFolderAt(screenPoint).empty())return FileDropTarget::Workspace;
+    if(previewActive||terminalActive||workspaceOnly||watchOnly||chatsOnly)return FileDropTarget::None;
     ScreenToClient(app,&screenPoint);
-    RECT chatArea{workspaceRight,Px(Header),layout.client.right,layout.client.bottom};
+    RECT chatArea{leftPanelRight,Px(Header),layout.client.right,layout.client.bottom};
     return PtInRect(&chatArea,screenPoint)?FileDropTarget::Chat:FileDropTarget::None;
 }
 LRESULT CALLBACK WorkspaceTreeProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR) {
@@ -2847,6 +3051,14 @@ LRESULT CALLBACK WorkspaceTreeProc(HWND window,UINT message,WPARAM wParam,LPARAM
     static HWND dragPreview=nullptr;
     static bool dragging=false,dragCancelled=false;
     auto hideDragPreview=[&] {if(dragPreview){DestroyWindow(dragPreview);dragPreview=nullptr;}};
+    if(message==WM_DROPFILES) {
+        auto drop=reinterpret_cast<HDROP>(wParam);
+        POINT point{};DragQueryPoint(drop,&point);ClientToScreen(window,&point);
+        auto paths=DroppedPaths(drop);DragFinish(drop);
+        auto folder=WorkspaceFolderAt(point);
+        if(!folder.empty())DropIntoWorkspace(folder,paths,false);
+        return 0;
+    }
     if(message==WM_LBUTTONDOWN) {
         hideDragPreview();draggedFile.clear();dragging=false;dragCancelled=false;
         TVHITTESTINFO hit{};hit.pt={GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
@@ -2897,6 +3109,7 @@ LRESULT CALLBACK WorkspaceTreeProc(HWND window,UINT message,WPARAM wParam,LPARAM
                 auto target=WorkspaceDropTarget(hit.pt);
                 if(target==FileDropTarget::Terminal)chat::InsertTerminalPaths(terminalWindow,{path});
                 if(target==FileDropTarget::Chat)AttachFiles({path});
+                if(target==FileDropTarget::Workspace)DropIntoWorkspace(WorkspaceFolderAt(hit.pt),{path},true);
             }else if(WorkspaceFileHit(item,hit)&&item==TreeView_GetSelection(window))OpenWorkspacePreview(item);
         }
         dragCancelled=false;
@@ -2938,17 +3151,32 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         if(!iconFontResource)return -1;
         surfaceBrush=CreateSolidBrush(Surface);CreateFonts();
         auto button=[&](const wchar_t* name,int id){HWND control=CreateWindowW(L"BUTTON",name,WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_CLIPSIBLINGS|BS_OWNERDRAW,0,0,0,0,window,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance,nullptr);auto original=reinterpret_cast<WNDPROC>(SetWindowLongPtrW(control,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(ButtonProc)));if(!oldButtonProc)oldButtonProc=original;return control;};
-        newButton=button(L"New chat",1);settingsButton=button(L"Settings",2);sidebarToggle=button(L"Collapse sidebar",4);sendButton=button(L"Send message",5);minButton=button(L"Minimize",10);maxButton=button(L"Restore",11);closeButton=button(L"Close",12);
+        newButton=button(L"New chat",1);settingsButton=button(L"Settings",2);sendButton=button(L"Send message",5);minButton=button(L"Minimize",10);maxButton=button(L"Restore",11);closeButton=button(L"Close",12);
         WNDCLASSW scrollClass{};scrollClass.lpfnWndProc=ConversationScrollProc;scrollClass.hInstance=instance;
         scrollClass.lpszClassName=L"ChatDarkScroll";scrollClass.hCursor=LoadCursorW(nullptr,IDC_ARROW);RegisterClassW(&scrollClass);
         conversationScroll=CreateWindowW(scrollClass.lpszClassName,L"Conversation scrollbar",WS_CHILD|WS_TABSTOP,0,0,0,0,window,reinterpret_cast<HMENU>(13),instance,nullptr);
-        historyList=CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_NOINTEGRALHEIGHT,0,0,0,0,window,reinterpret_cast<HMENU>(7),instance,nullptr);
-        SetWindowSubclass(historyList,HistoryListProc,1,0);
-        SendMessageW(historyList,LB_SETITEMHEIGHT,0,Px(36));
-        historyButton=button(L"Chat history",9);
+        historyButton=button(L"Chats",9);
+        chatList=CreateWindowW(L"LISTBOX",L"",WS_CHILD|WS_CLIPSIBLINGS|WS_TABSTOP|WS_VSCROLL|
+            LBS_NOTIFY|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_NOINTEGRALHEIGHT,0,0,0,0,window,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(ChatListControl)),instance,nullptr);
+        if(!chatList)return -1;
+        SetWindowTheme(chatList,L"DarkMode_Explorer",nullptr);
+        SetWindowSubclass(chatList,SettingsScrollProc,3,0);
+        SetWindowSubclass(chatList,ChatListProc,1,0);
         workspaceButton=button(L"Workspace",8);
         terminalButton=button(L"Terminal",25);
         watchButton=button(L"Watch mode",14);
+        watchRepeatButton=button(L"Repeat: Once",WatchPanelRepeat);
+        watchStartButton=button(L"Start watching",WatchPanelStart);
+        auto watchField=[&](int id,DWORD style,WPARAM limit) {
+            auto field=CreateWindowW(L"EDIT",L"",WS_CHILD|WS_TABSTOP|style,0,0,0,0,window,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),instance,nullptr);
+            SetWindowSubclass(field,SettingsEditProc,1,1);
+            SendMessageW(field,EM_SETLIMITTEXT,limit,0);return field;
+        };
+        watchIntervalInput=watchField(WatchPanelInterval,ES_NUMBER|ES_AUTOHSCROLL,4);
+        watchConditionInput=watchField(WatchPanelCondition,ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN,2000);
+        watchActionInput=watchField(WatchPanelAction,ES_MULTILINE|ES_AUTOVSCROLL|ES_WANTRETURN,2000);
         clearAttachmentsButton=button(L"Remove attachments",6);ShowWindow(clearAttachmentsButton,SW_HIDE);
         INITCOMMONCONTROLSEX commonControls{sizeof(commonControls),ICC_WIN95_CLASSES};InitCommonControlsEx(&commonControls);
         workspacePicker=button(L"Choose workspace folder",15);ShowWindow(workspacePicker,SW_HIDE);
@@ -2956,6 +3184,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             TVS_HASBUTTONS|TVS_LINESATROOT|TVS_FULLROWSELECT|TVS_SHOWSELALWAYS|TVS_DISABLEDRAGDROP,
             0,0,0,0,window,reinterpret_cast<HMENU>(16),instance,nullptr);
         if(!workspaceTree)return -1;
+        DragAcceptFiles(workspaceTree,TRUE);
         SetWindowSubclass(workspaceTree,WorkspaceTreeProc,1,0);
         SetWindowTheme(workspaceTree,L"DarkMode_Explorer",nullptr);
         TreeView_SetBkColor(workspaceTree,Background);TreeView_SetTextColor(workspaceTree,Ink);
@@ -2968,7 +3197,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         workspaceHorizontalScroll=CreateWindowW(scrollClass.lpszClassName,L"Workspace horizontal scrollbar",WS_CHILD|WS_CLIPSIBLINGS,
             0,0,0,0,window,reinterpret_cast<HMENU>(20),instance,nullptr);
         navTooltips=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,window,nullptr,instance,nullptr);
-        for(auto control:{newButton,historyButton,workspaceButton,workspacePicker,terminalButton,watchButton,settingsButton,sidebarToggle,sendButton,clearAttachmentsButton}) {
+        for(auto control:{newButton,historyButton,workspaceButton,workspacePicker,terminalButton,watchButton,settingsButton,sendButton,clearAttachmentsButton}) {
             TOOLINFOW tool{};tool.cbSize=sizeof(tool);tool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;tool.hwnd=window;tool.uId=reinterpret_cast<UINT_PTR>(control);tool.lpszText=LPSTR_TEXTCALLBACKW;
             SendMessageW(navTooltips,TTM_ADDTOOLW,0,reinterpret_cast<LPARAM>(&tool));
         }
@@ -2981,7 +3210,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             for(const auto& item:savedHistory.chats)if(item.id==savedHistory.activeId){messages=item.messages;apiHistory=item.context;restoringChat=true;SetWindowTextW(input,item.draft.c_str());restoringChat=false;chat::ChatWorkspace(configDirectory,item.id);break;}
             PersistChat();scroll=1000000;
         }catch(const std::exception& error){historyWritable=false;historyError=chat::Wide(error.what());PostMessageW(window,WM_APP+2,0,0);PersistChat();}
-        RefreshChats();DragAcceptFiles(window,TRUE);DragAcceptFiles(input,TRUE);SetTimer(window,11,100,nullptr);
+        DragAcceptFiles(window,TRUE);DragAcceptFiles(input,TRUE);SetTimer(window,11,100,nullptr);
         return 0;
     }
     case WM_DPICHANGED: {
@@ -2998,24 +3227,16 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize={Px(360),Px(540)};return 0;
     case WM_COMMAND:
         if(LOWORD(wParam)==9&&HIWORD(wParam)==BN_CLICKED){
-            if(previewActive||terminalActive) {
-                if(!CloseWorkspacePreview())return 0;
-                terminalActive=false;
-                if(workspaceOnly)ShowWorkspace(false);else Layout();
-                SetFocus(input);return 0;
-            }
-            if(workspaceView.visible) {
-                sidebarExpanded=true;ShowWorkspace(false);
-                if(sidebarWide){SetFocus(historyList);return 0;}
-            }
-            auto menu=CreatePopupMenu();
-            for(size_t i=0;i<savedHistory.chats.size();++i){auto label=savedHistory.chats[i].title;size_t at=0;while((at=label.find(L'&',at))!=label.npos){label.insert(at,1,L'&');at+=2;}AppendMenuW(menu,MF_STRING|(savedHistory.chats[i].id==savedHistory.activeId?MF_CHECKED:0),1000+i,label.c_str());}
-            RECT rect{};GetWindowRect(historyButton,&rect);auto choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_LEFTALIGN,rect.right,rect.top,0,window,nullptr);DestroyMenu(menu);
-            if(choice>=1000)OpenChat(choice-1000);return 0;
+            ToggleChatsPanel();return 0;
         }
-        if(LOWORD(wParam)==7&&HIWORD(wParam)==LBN_SELCHANGE){auto index=SendMessageW(historyList,LB_GETCURSEL,0,0);if(index!=LB_ERR)OpenChat(static_cast<size_t>(index));return 0;}
+        if(LOWORD(wParam)==ChatListControl&&HIWORD(wParam)==LBN_SELCHANGE) {
+            auto index=SendMessageW(chatList,LB_GETCURSEL,0,0);
+            if(index!=LB_ERR)OpenChat(static_cast<size_t>(index));
+            return 0;
+        }
         if(LOWORD(wParam)==8&&HIWORD(wParam)==BN_CLICKED){
-            if(workspaceOnly&&(previewActive||terminalActive)){
+            if(watchPanelVisible||chatsVisible)ShowWorkspace(true);
+            else if(workspaceOnly&&(previewActive||terminalActive)){
                 if(CloseWorkspacePreview()){terminalActive=false;ShowWorkspace(true);}
             }
             else ShowWorkspace(!workspaceView.visible);
@@ -3023,10 +3244,14 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         }
         if(LOWORD(wParam)==25&&HIWORD(wParam)==BN_CLICKED){ShowTerminal(window);return 0;}
         if(LOWORD(wParam)==15&&HIWORD(wParam)==BN_CLICKED){ChooseWorkspace(window);return 0;}
-        if(LOWORD(wParam)==14&&HIWORD(wParam)==BN_CLICKED){ToggleWatch();return 0;}
+        if(LOWORD(wParam)==14&&HIWORD(wParam)==BN_CLICKED){ShowWatchPanel(!watchPanelVisible);return 0;}
+        if(LOWORD(wParam)==WatchPanelRepeat&&HIWORD(wParam)==BN_CLICKED){
+            if(!watchEnabled){watchRepeat=!watchRepeat;SetWindowTextW(watchRepeatButton,watchRepeat?L"Repeat: Until stopped":L"Repeat: Once");}
+            return 0;
+        }
+        if(LOWORD(wParam)==WatchPanelStart&&HIWORD(wParam)==BN_CLICKED){StartWatchFromPanel();return 0;}
         if(LOWORD(wParam)==6&&HIWORD(wParam)==BN_CLICKED){pendingAttachments.clear();Layout();SetFocus(input);return 0;}
-        if(LOWORD(wParam)==4){if(workspaceView.visible)ShowWorkspace(false);else{sidebarExpanded=!sidebarExpanded;Layout();}SetTimer(window,WindowPlacementTimer,350,nullptr);return 0;}
-        if(HIWORD(wParam)==BN_CLICKED){switch(LOWORD(wParam)){case 1:Reset();break;case 2:OpenSettings();break;case 5:if(busy){if(watchEnabled)StopWatch();else StopAgent();}else Send();break;case 10:ShowWindow(window,SW_MINIMIZE);break;case 11:ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);break;case 12:PostMessageW(window,WM_CLOSE,0,0);break;}}
+        if(HIWORD(wParam)==BN_CLICKED){switch(LOWORD(wParam)){case 1:Reset();break;case 2:OpenSettings();break;case 5:if(watchEnabled)StopWatch();else if(busy)StopAgent();else Send();break;case 10:ShowWindow(window,SW_MINIMIZE);break;case 11:ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE);break;case 12:PostMessageW(window,WM_CLOSE,0,0);break;}}
         if(HIWORD(wParam)==EN_CHANGE&&LOWORD(wParam)==3){RedrawWindow(input,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE);if(!recallingPrompt){recalledPrompt.reset();promptRecallDraft.clear();}Layout(true);if(!restoringChat)SetTimer(window,9,700,nullptr);}
         return 0;
     case WM_NOTIFY: {
@@ -3066,14 +3291,15 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
                     previewDocument&&previewDocument->source?L"Show formatted Markdown":L"Edit Markdown source");
                 return 0;
             }
-            if(control==historyButton&&(previewActive||terminalActive)){info->lpszText=const_cast<wchar_t*>(L"Back to chat");return 0;}
+            if(control==historyButton){info->lpszText=const_cast<wchar_t*>(chatsVisible?L"Close chats":L"Chats");return 0;}
             if(control==terminalButton){info->lpszText=const_cast<wchar_t*>(L"Terminal");return 0;}
-            if(control==watchButton){info->lpszText=const_cast<wchar_t*>(watchEnabled?L"Stop watch mode (Ctrl+Alt+F8)":L"Watch mode");return 0;}
-            if(control==workspaceButton||control==workspacePicker||(control==sidebarToggle&&workspaceView.visible)) {
-                info->lpszText=const_cast<wchar_t*>(control==workspacePicker?L"Choose workspace folder":workspaceView.visible?L"Close workspace":L"Open workspace");
+            if(control==watchButton){info->lpszText=const_cast<wchar_t*>(L"Watch mode setup");return 0;}
+            if(control==sendButton&&watchEnabled){info->lpszText=const_cast<wchar_t*>(L"Stop watch mode");return 0;}
+            if(control==workspaceButton||control==workspacePicker) {
+                info->lpszText=const_cast<wchar_t*>(control==workspacePicker?L"Choose workspace folder":workspaceRight>sideWidth?L"Close workspace":L"Open workspace");
                 return 0;
             }
-            info->lpszText=const_cast<wchar_t*>(control==clearAttachmentsButton?L"Remove attachments":control==sendButton?(busy?L"Stop agent":L"Send message"):control==sidebarToggle?(sidebarWide?L"Collapse sidebar (Ctrl+B)":L"Expand sidebar (Ctrl+B)"):control==settingsButton?L"Settings":control==historyButton?L"Chat history":L"New chat");
+            info->lpszText=const_cast<wchar_t*>(control==clearAttachmentsButton?L"Remove attachments":control==sendButton?(busy?L"Stop agent":L"Send message"):control==settingsButton?L"Settings":control==historyButton?L"Chat history":L"New chat");
             return 0;
         }
         break;
@@ -3089,13 +3315,13 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             }
         }
         struct DropGuard {HDROP value;~DropGuard(){DragFinish(value);}} guard{drop};
-        std::vector<std::filesystem::path> paths;
-        UINT count=DragQueryFileW(drop,0xffffffff,nullptr,0);
-        for(UINT i=0;i<count;++i) {
-            UINT length=DragQueryFileW(drop,i,nullptr,0);std::wstring path(static_cast<size_t>(length)+1,L'\0');
-            if(DragQueryFileW(drop,i,path.data(),length+1)){path.resize(length);paths.emplace_back(std::move(path));}
+        POINT point{};
+        if(DragQueryPoint(drop,&point)) {
+            ClientToScreen(window,&point);
+            auto folder=WorkspaceFolderAt(point);
+            if(!folder.empty()){DropIntoWorkspace(folder,DroppedPaths(drop),false);return 0;}
         }
-        AttachFiles(paths);
+        AttachFiles(DroppedPaths(drop));
         return 0;
     }
     case WM_APP+1: {
@@ -3134,11 +3360,11 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             messages[*streamingMessage].text+=result->reply.text;
         } else {
             busy=false;
-            SetWindowTextW(sendButton,L"Send message");InvalidateRect(sendButton,nullptr,TRUE);
+            SetWindowTextW(sendButton,watchEnabled?L"Stop watch mode":L"Send message");InvalidateRect(sendButton,nullptr,TRUE);
             InterruptStep(L"Failed");
             promptUsage.elapsedMs+=result->reply.metrics.elapsedMs;
             promptRunStarted=0;
-            PromptActivity(result->reply.ok?(watchEnabled&&!result->watchComplete?L"Watching":L""):L"Failed");
+            PromptActivity(result->reply.ok?(watchEnabled&&(watchRepeat||!result->watchComplete)?L"Watching":L""):L"Failed");
             if(!result->history.empty())apiHistory=std::move(result->history);
             if(result->reply.ok&&streamingMessage)messages[*streamingMessage]={L"assistant",std::move(result->reply.text)};
             else {
@@ -3147,7 +3373,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             }
             streamingMessage.reset();
             if(watchEnabled) {
-                if(result->watchComplete||!result->reply.ok){currentPrompt.reset();StopWatch(false);}
+                if((result->watchComplete&&!watchRepeat)||!result->reply.ok){currentPrompt.reset();StopWatch(false);}
                 else SetTimer(window,WatchTimer,watchIntervalMs,nullptr);
             }else currentPrompt.reset();
             PersistChat();
@@ -3189,9 +3415,9 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         break;
     case WM_LBUTTONDOWN: {
         POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
-        if(HitWorkspaceDivider(point)) {
-            workspaceDragOffset=point.x-workspaceRight;
-            resizingWorkspace=true;SetCapture(window);InvalidateRect(window,nullptr,FALSE);return 0;
+        if(HitLeftPanelDivider(point)) {
+            leftPanelDragOffset=point.x-leftPanelRight;
+            resizingLeftPanel=true;SetCapture(window);InvalidateRect(window,nullptr,FALSE);return 0;
         }
         if(PtInRect(&layout.conversation,point)&&!PtInRect(&layout.composer,point)) {
             UpdateWindow(window);
@@ -3203,10 +3429,10 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
         }break;
     }
     case WM_MOUSEMOVE:
-        if(resizingWorkspace){ResizeWorkspace(GET_X_LPARAM(lParam));return 0;}
+        if(resizingLeftPanel){ResizeLeftPanel(GET_X_LPARAM(lParam));return 0;}
         if(dragText){textEnd=HitChatText({GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)});InvalidateRect(window,&layout.conversation,FALSE);return 0;}break;
     case WM_CAPTURECHANGED:
-        if(resizingWorkspace){resizingWorkspace=false;SetTimer(window,WindowPlacementTimer,350,nullptr);InvalidateRect(window,nullptr,FALSE);}
+        if(resizingLeftPanel){resizingLeftPanel=false;SetTimer(window,WindowPlacementTimer,350,nullptr);InvalidateRect(window,nullptr,FALSE);}
         pressedStep.reset();dragText=false;KillTimer(window,10);break;
     case WM_CONTEXTMENU: {
         POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};auto client=point;ScreenToClient(window,&client);
@@ -3219,7 +3445,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     case WM_MOUSEWHEEL:SetConversationScroll(scroll-GET_WHEEL_DELTA_WPARAM(wParam)/WHEEL_DELTA*Px(64));return 0;
     case WM_LBUTTONUP: {
         POINT point{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
-        if(resizingWorkspace){ResizeWorkspace(point.x);ReleaseCapture();return 0;}
+        if(resizingLeftPanel){ResizeLeftPanel(point.x);ReleaseCapture();return 0;}
         if(pressedStep) {
             auto index=*pressedStep;pressedStep.reset();ReleaseCapture();
             UpdateWindow(window);
@@ -3235,7 +3461,7 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     }
     case WM_SETCURSOR: {
         POINT point{};GetCursorPos(&point);ScreenToClient(window,&point);
-        if(LOWORD(lParam)==HTCLIENT&&(resizingWorkspace||HitWorkspaceDivider(point))){SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return TRUE;}
+        if(LOWORD(lParam)==HTCLIENT&&(resizingLeftPanel||HitLeftPanelDivider(point))){SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return TRUE;}
         if(LOWORD(lParam)==HTCLIENT&&!PtInRect(&layout.composer,point))for(const auto& step:stepHits)if(PtInRect(&step.rect,point)){SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
         if(LOWORD(lParam)==HTCLIENT&&PtInRect(&layout.conversation,point)&&!PtInRect(&layout.composer,point))for(const auto& link:responseLinks)if(PtInRect(&link.rect,point)){SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
         if(LOWORD(lParam)==HTCLIENT&&PtInRect(&layout.conversation,point)&&!PtInRect(&layout.composer,point)){SetCursor(LoadCursorW(nullptr,IDC_IBEAM));return TRUE;}
@@ -3249,22 +3475,13 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
     }
     case WM_DRAWITEM: {
         auto& item=*reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-        if(wParam==7){
-            bool hovered=static_cast<int>(item.itemID)==hoveredChat;
-            Fill(item.hDC,item.rcItem,(item.itemState&ODS_SELECTED)?Surface:hovered?Panel:Background);
+        if(item.CtlID==ChatListControl) {
+            auto rect=item.rcItem;
+            Fill(item.hDC,rect,item.itemState&ODS_SELECTED?RGB(48,59,69):Background);
             if(item.itemID<savedHistory.chats.size()) {
-                auto rect=item.rcItem;rect.left+=Px(12);rect.right-=Px(hovered?40:8);
-                Text(item.hDC,savedHistory.chats[item.itemID].title,rect,bodyFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-                if(hovered) {
-                    auto button=ChatDeleteRect(item.rcItem);POINT cursor{};GetCursorPos(&cursor);ScreenToClient(historyList,&cursor);
-                    auto color=PtInRect(&button,cursor)?RGB(244,161,148):Muted;
-                    int x=(button.left+button.right)/2,y=(button.top+button.bottom)/2;
-                    Line(item.hDC,x-Px(6),y-Px(5),x+Px(6),y-Px(5),color);
-                    Line(item.hDC,x-Px(4),y-Px(3),x-Px(4),y+Px(6),color);Line(item.hDC,x+Px(4),y-Px(3),x+Px(4),y+Px(6),color);
-                    Line(item.hDC,x-Px(4),y+Px(6),x+Px(4),y+Px(6),color);
-                    Line(item.hDC,x-Px(2),y-Px(7),x+Px(2),y-Px(7),color);
-                    Line(item.hDC,x-Px(1),y-Px(2),x-Px(1),y+Px(3),color);Line(item.hDC,x+Px(1),y-Px(2),x+Px(1),y+Px(3),color);
-                }
+                rect.left+=Px(8);rect.right-=Px(8);
+                Text(item.hDC,savedHistory.chats[item.itemID].title,rect,smallFont,Ink,
+                    DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
             }
             return TRUE;
         }
@@ -3305,7 +3522,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
     WNDCLASSW windowClass{};windowClass.lpfnWndProc=WindowProc;windowClass.hInstance=instance;windowClass.lpszClassName=L"ChatHarness";windowClass.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     windowClass.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));RegisterClassW(&windowClass);
     auto savedWindow=chat::LoadWindowState(configDirectory);
-    if(savedWindow){sidebarExpanded=savedWindow->sidebarExpanded;settingsLastTab=savedWindow->settingsTab;workspaceView=std::move(savedWindow->workspace);}
+    if(savedWindow){settingsLastTab=savedWindow->settingsTab;workspaceView=std::move(savedWindow->workspace);}
     RECT bounds=savedWindow?chat::VisibleWindowRect(savedWindow->normal):RECT{CW_USEDEFAULT,CW_USEDEFAULT,0,0};
     // The client area draws the title bar and owns its caption buttons.
     constexpr DWORD windowStyle=WS_THICKFRAME|WS_SYSMENU|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_CLIPCHILDREN;
@@ -3321,12 +3538,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
     // The launcher's startup state can override the first ShowWindow call.
     if(!IsWindowVisible(window)||IsIconic(window)||((IsZoomed(window)!=FALSE)!=maximize))ShowWindow(window,showCommand);
     SetFocus(workspaceOnly?workspaceTree:input);
-    ACCEL toggle{FVIRTKEY|FCONTROL,'B',4};auto shortcuts=CreateAcceleratorTableW(&toggle,1);
     MSG message;BOOL status;while((status=GetMessageW(&message,nullptr,0,0))>0){
-        if((terminalWindow&&GetFocus()==terminalWindow)||!TranslateAcceleratorW(window,shortcuts,&message)){
-            TranslateMessage(&message);DispatchMessageW(&message);
-        }
+        TranslateMessage(&message);DispatchMessageW(&message);
     }
-    if(shortcuts)DestroyAcceleratorTable(shortcuts);return status==-1?1:0;
+    return status==-1?1:0;
 }
 

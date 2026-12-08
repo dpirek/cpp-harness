@@ -59,7 +59,10 @@ void ChatWorker::Loop() {
                 auto capture=RunComputer({{"action","screenshot"}},*job.cancel);
                 if(job.cancel->IsCancelled())throw std::runtime_error("Watch mode stopped.");
                 if(capture.screenshot.data.empty())throw std::runtime_error("Watch mode could not capture the desktop: "+capture.output.dump());
-                Message observation{L"user",L"Active Watch mode task:\n"+job.watchGoal+L"\n\nCurrent desktop screenshot bounds: "+Wide(capture.output.dump())};
+                Message observation{L"user",L"Active Watch mode task:\n"+job.watchGoal+
+                    L"\n\nEvaluate the condition using this cycle's screenshot. If it is not clearly met, report what you are waiting for and take no action. "
+                    L"If it is met, carry out the specified action at most once this cycle and report whether it was completed."
+                    L"\n\nCurrent desktop screenshot bounds: "+Wide(capture.output.dump())};
                 observation.attachments.push_back(std::move(capture.screenshot));
                 job.messages.push_back(std::move(observation));
                 delivery_(Result{job.generation,Reply{ToolOutput(Wide(capture.output.dump())),true},false,UpdateKind::Diagnostic,{},false,L"Desktop screenshot captured"});

@@ -104,27 +104,16 @@ try {
  $window=[UiCheck]::Find($process.Id)
  if($window -eq [IntPtr]::Zero){throw 'App window not created.'}
  if(![UiCheck]::IsZoomed($window)){throw 'App must launch maximized.'}
- $toggle=[UiCheck]::GetDlgItem($window,4)
- if($toggle -eq [IntPtr]::Zero){throw 'Sidebar toggle missing.'}
- $expandedNav=New-Object UiCheck+Rect;$expandedInput=New-Object UiCheck+Rect
- $null=[UiCheck]::GetWindowRect([UiCheck]::GetDlgItem($window,1),[ref]$expandedNav)
- $null=[UiCheck]::GetWindowRect([UiCheck]::GetDlgItem($window,3),[ref]$expandedInput)
- $toggleBounds=New-Object UiCheck+Rect;$null=[UiCheck]::GetWindowRect($toggle,[ref]$toggleBounds)
- $compactSize=[int][Math]::Round(40*[UiCheck]::GetDpiForWindow($window)/96)
- $toggleInset=[int][Math]::Round(16*[UiCheck]::GetDpiForWindow($window)/96)
- if($toggleBounds.Right-$toggleBounds.Left -ne $compactSize -or $toggleBounds.Bottom-$toggleBounds.Top -ne $compactSize -or $toggleBounds.Right -ne $expandedNav.Right-$toggleInset -or $toggleBounds.Bottom -gt $expandedNav.Top){throw 'Sidebar toggle must be a compact square aligned to the right above New chat.'}
- $null=[UiCheck]::SendMessage($toggle,0xf5,[IntPtr]::Zero,[IntPtr]::Zero)
- $collapsedNav=New-Object UiCheck+Rect;$collapsedInput=New-Object UiCheck+Rect
- $null=[UiCheck]::GetWindowRect([UiCheck]::GetDlgItem($window,1),[ref]$collapsedNav)
- $null=[UiCheck]::GetWindowRect([UiCheck]::GetDlgItem($window,3),[ref]$collapsedInput)
+ if([UiCheck]::GetDlgItem($window,4) -ne [IntPtr]::Zero -or [UiCheck]::IsWindowVisible([UiCheck]::GetDlgItem($window,7))){throw 'The icon rail should start without an open Chats panel.'}
+ $rail=New-Object UiCheck+Rect
+ $null=[UiCheck]::GetWindowRect([UiCheck]::GetDlgItem($window,1),[ref]$rail)
  $railWidth=[int][Math]::Round(72*[UiCheck]::GetDpiForWindow($window)/96)
- if($collapsedNav.Right-$collapsedNav.Left -ne $railWidth){throw 'Collapsed sidebar must be a 72 DIP icon rail.'}
- if($collapsedInput.Left -ge $expandedInput.Left -or $collapsedInput.Right-$collapsedInput.Left -lt $expandedInput.Right-$expandedInput.Left){throw 'Collapsed sidebar must give the conversation more space.'}
- SaveWindowPreview $window 'sidebar-collapsed-preview.png'
+ if($rail.Right-$rail.Left -ne $railWidth -or ![UiCheck]::IsWindowVisible([UiCheck]::GetDlgItem($window,9))){throw 'The fixed icon rail must show Chat history.'}
+ SaveWindowPreview $window 'sidebar-preview.png'
  $settings=[UiCheck]::GetDlgItem($window,2)
  if($settings -eq [IntPtr]::Zero){throw 'Settings button missing.'}
  $settingsBounds=New-Object UiCheck+Rect;$null=[UiCheck]::GetWindowRect($settings,[ref]$settingsBounds)
- if($settingsBounds.Left -ne $collapsedNav.Left -or $settingsBounds.Right -ne $collapsedNav.Right -or ($settingsBounds.Bottom-$settingsBounds.Top) -ne ($collapsedNav.Bottom-$collapsedNav.Top)){throw 'Collapsed Settings must fill a sidebar row like New chat.'}
+ if($settingsBounds.Left -ne $rail.Left -or $settingsBounds.Right -ne $rail.Right -or ($settingsBounds.Bottom-$settingsBounds.Top) -ne ($rail.Bottom-$rail.Top)){throw 'Settings must fill a sidebar row like New chat.'}
  $null=[UiCheck]::PostMessage($window,0x111,[IntPtr]2,$settings)
  $dialog=[IntPtr]::Zero
  for($attempt=0;$attempt -lt 50;$attempt++){Start-Sleep -Milliseconds 100;$dialog=[UiCheck]::FindDialog($process.Id);if($dialog -ne [IntPtr]::Zero){break}}
@@ -252,11 +241,7 @@ try {
  }
  $null=[UiCheck]::SendMessage($dialog,0x111,[IntPtr]2,[IntPtr]::Zero)
  if(![UiCheck]::IsWindowEnabled($window)){throw 'Cancel must restore the main window.'}
- $null=[UiCheck]::SendMessage($window,0x111,[IntPtr]0x10004,[IntPtr]::Zero)
- $restoredNav=New-Object UiCheck+Rect;$restoredInput=New-Object UiCheck+Rect
- $null=[UiCheck]::GetWindowRect([UiCheck]::GetDlgItem($window,1),[ref]$restoredNav)
- $null=[UiCheck]::GetWindowRect([UiCheck]::GetDlgItem($window,3),[ref]$restoredInput)
- if($restoredNav.Right -ne $expandedNav.Right -or $restoredInput.Left -ne $expandedInput.Left){throw 'Expanded sidebar must restore the original layout.'}
+
  $inputWindow=[UiCheck]::GetDlgItem($window,3)
  function InputHeight {
   $r=New-Object UiCheck+Rect
@@ -400,9 +385,12 @@ try {
   $after=Get-Content -LiteralPath $historyPath -Raw | ConvertFrom-Json
   if($after.active_chat_id -eq $previousId -or $after.active_chat_id -notmatch '^[A-Za-z0-9]{5}$'){throw 'New chat needs a distinct five-character ID.'}
   if(!(Test-Path -LiteralPath (Join-Path $isolated ('.workspace/'+$after.active_chat_id)))){throw 'Chat workspace folder missing.'}
-  $list=[UiCheck]::GetDlgItem($window,7)
-  $null=[UiCheck]::SendMessage($list,0x186,[IntPtr]1,[IntPtr]::Zero)
-  $null=[UiCheck]::SendMessage($window,0x111,[IntPtr]0x10007,$list)
+  $previousIndex=[Array]::IndexOf([string[]]@($after.chats.id),[string]$previousId)
+  $null=[UiCheck]::SendMessage([UiCheck]::GetDlgItem($window,9),0xf5,[IntPtr]::Zero,[IntPtr]::Zero)
+  $chatList=[UiCheck]::GetDlgItem($window,7)
+  if(![UiCheck]::IsWindowVisible($chatList)){throw 'The Chats icon must open the chat list.'}
+  $null=[UiCheck]::SendMessage($chatList,0x186,[IntPtr]$previousIndex,[IntPtr]::Zero)
+  $null=[UiCheck]::SendMessage($window,0x111,[IntPtr]0x10007,$chatList)
   $selectedHistory=Get-Content -LiteralPath $historyPath -Raw | ConvertFrom-Json
   if($selectedHistory.active_chat_id -ne $previousId){throw 'Selecting history must restore the old chat.'}
   $restoredDraft=New-Object System.Text.StringBuilder 512
@@ -410,18 +398,14 @@ try {
   if($restoredDraft.ToString() -ne 'Keep this draft'){throw 'Chat selection must restore its draft.'}
   $wide=[int][Math]::Round(900*[UiCheck]::GetDpiForWindow($window)/96)
   $null=[UiCheck]::SetWindowPos($window,[IntPtr]::Zero,60,60,$wide,1200,0x14)
-  if(![UiCheck]::IsWindowVisible($list)){throw 'Expanded sidebar must show chat history.'}
+  $wideRail=New-Object UiCheck+Rect
+  $null=[UiCheck]::GetWindowRect([UiCheck]::GetDlgItem($window,1),[ref]$wideRail)
+  if($wideRail.Right-$wideRail.Left -ne $railWidth){throw 'The icon rail should remain fixed on wide windows.'}
   function DeleteHistoryRow([int]$index) {
-   $historyList=[UiCheck]::GetDlgItem($window,7)
-   $null=[UiCheck]::SendMessage($historyList,0x197,[IntPtr]$index,[IntPtr]::Zero)
-   $rowHeight=[int][UiCheck]::SendMessage($historyList,0x1a1,[IntPtr]::Zero,[IntPtr]::Zero).ToInt64()
-   $bounds=New-Object UiCheck+Rect;$null=[UiCheck]::GetClientRect($historyList,[ref]$bounds)
-   $x=$bounds.Right-[int][Math]::Round(20*[UiCheck]::GetDpiForWindow($window)/96)
-   $position=[IntPtr](($rowHeight/2 -shl 16) -bor $x)
-   $null=[UiCheck]::SendMessage($historyList,0x200,[IntPtr]::Zero,$position)
-   SaveWindowPreview $window 'chat-delete-hover-preview.png'
-   $null=[UiCheck]::SendMessage($historyList,0x201,[IntPtr]1,$position)
-   $null=[UiCheck]::SendMessage($historyList,0x202,[IntPtr]::Zero,$position)
+   $chatList=[UiCheck]::GetDlgItem($window,7)
+   if(![UiCheck]::IsWindowVisible($chatList)){$null=[UiCheck]::SendMessage([UiCheck]::GetDlgItem($window,9),0xf5,[IntPtr]::Zero,[IntPtr]::Zero)}
+   $null=[UiCheck]::SendMessage($chatList,0x186,[IntPtr]$index,[IntPtr]::Zero)
+   $null=[UiCheck]::SendMessage($chatList,0x100,[IntPtr]46,[IntPtr]::Zero)
   }
   $deleteId=$after.active_chat_id
   DeleteHistoryRow 0
@@ -451,8 +435,7 @@ try {
   if(![UiCheck]::IsZoomed($window)){throw 'Restart must restore maximized state.'}
   $send=[UiCheck]::GetDlgItem($window,5)
   $null=[UiCheck]::SendMessage($send,0xf5,[IntPtr]::Zero,[IntPtr]::Zero)
-  $historyList=[UiCheck]::GetDlgItem($window,7)
-  $activeIndex=[int][UiCheck]::SendMessage($historyList,0x188,[IntPtr]::Zero,[IntPtr]::Zero).ToInt64()
+  $activeIndex=[Array]::IndexOf([string[]]@($restoredHistory.chats.id),[string]$previousId)
   DeleteHistoryRow $activeIndex
   $deletedActive=Get-Content -LiteralPath $historyPath -Raw | ConvertFrom-Json
   if($deletedActive.chats.id -contains $previousId -or $deletedActive.active_chat_id -eq $previousId){throw 'Deleting a running active chat must stop it and remove its history.'}

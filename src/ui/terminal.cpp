@@ -1,6 +1,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include "ui/terminal.h"
+#include "config/terminal_settings.h"
 #include "common/text_encoding.h"
 #include <windowsx.h>
 #include <shellapi.h>
@@ -32,7 +33,7 @@ class Process {
     bool stopping_=false,ended_=false;
 public:
     ~Process(){Stop();}
-    void Start(COORD size,const std::filesystem::path& directory) {
+    void Start(COORD size,const std::filesystem::path& directory,std::vector<wchar_t>& environment) {
         Handle readInput,writeOutput;
         if(!CreatePipe(&readInput.value,&input_.value,nullptr,0)||!CreatePipe(&output_.value,&writeOutput.value,nullptr,0)||
             FAILED(CreatePseudoConsole(size,readInput.value,writeOutput.value,0,&console_)))
@@ -68,8 +69,8 @@ public:
             L"'PS ' + $location + ('>' * ($NestedPromptLevel + 1)) + ' ' }\"";
         STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.lpAttributeList=list;
         PROCESS_INFORMATION info{};
-        if(!CreateProcessW(shell.c_str(),command.data(),nullptr,nullptr,FALSE,EXTENDED_STARTUPINFO_PRESENT,
-            nullptr,directory.c_str(),&startup.StartupInfo,&info))
+        if(!CreateProcessW(shell.c_str(),command.data(),nullptr,nullptr,FALSE,EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT,
+            environment.data(),directory.c_str(),&startup.StartupInfo,&info))
             throw std::runtime_error("Could not start Windows PowerShell in this workspace.");
         process_.value=info.hProcess;CloseHandle(info.hThread);
         writer_=std::thread([this]{
@@ -323,10 +324,12 @@ public:
 
 struct View {
     std::filesystem::path directory;
+    std::filesystem::path settingsDirectory;
     std::unique_ptr<Process> process;
     Screen screen;
     HFONT font=nullptr,heading=nullptr;
     int dpi=96,cellWidth=8,lineHeight=16,padding=12,header=42;
+    int fontSize=DefaultTerminalFontSize,renderedFontSize=0;
     wchar_t highSurrogate=0;
     bool exited=false,skipChar=false;
     ~View(){if(font)DeleteObject(font);if(heading)DeleteObject(heading);}
@@ -334,10 +337,10 @@ struct View {
     int OutputTop()const{return header+padding;}
     void Resize(HWND window) {
         auto nextDpi=GetDpiForWindow(window);
-        if(!font||static_cast<UINT>(dpi)!=nextDpi) {
+        if(!font||static_cast<UINT>(dpi)!=nextDpi||fontSize!=renderedFontSize) {
             dpi=nextDpi?static_cast<int>(nextDpi):96;
             if(font)DeleteObject(font);if(heading)DeleteObject(heading);
-            font=CreateFontW(-Px(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
+            font=CreateFontW(-Px(fontSize),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
                 CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
             heading=CreateFontW(-Px(14),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,
                 CLEARTYPE_QUALITY,0,L"Segoe UI");
@@ -346,6 +349,7 @@ struct View {
             cellWidth=std::max(1L,metrics.tmAveCharWidth);lineHeight=std::max(1L,metrics.tmHeight)+Px(2);
             SelectObject(dc,previous);ReleaseDC(window,dc);
             padding=Px(12);header=Px(42);
+            renderedFontSize=fontSize;
         }
         RECT rect{};GetClientRect(window,&rect);
         int columns=std::clamp(static_cast<int>(rect.right-2*padding)/cellWidth,2,512);
@@ -361,7 +365,10 @@ struct View {
         Resize(window);
         try {
             auto session=std::make_unique<Process>();
-            session->Start({static_cast<SHORT>(screen.Columns()),static_cast<SHORT>(screen.Rows())},directory);
+            auto settings=LoadTerminalSettings(settingsDirectory);
+            fontSize=settings.fontSize;Resize(window);
+            auto environment=TerminalEnvironmentBlock(ParseTerminalEnvironment(settings.environment));
+            session->Start({static_cast<SHORT>(screen.Columns()),static_cast<SHORT>(screen.Rows())},directory,environment);
             process=std::move(session);SetTimer(window,PollTimer,30,nullptr);
         }catch(const std::exception& error) {
             exited=true;screen.Feed(std::string(error.what())+"\r\nPress Enter to try again.");
@@ -564,9 +571,14 @@ HWND CreateTerminalView(HWND parent,HINSTANCE instance) {
     return CreateWindowW(cls.lpszClassName,L"",WS_CHILD|WS_TABSTOP|WS_CLIPSIBLINGS,
         0,0,0,0,parent,reinterpret_cast<HMENU>(26),instance,nullptr);
 }
-void OpenTerminalSession(HWND view,const std::filesystem::path& directory) {
+void OpenTerminalSession(HWND view,const std::filesystem::path& directory,const std::filesystem::path& settingsDirectory) {
     auto state=reinterpret_cast<View*>(GetWindowLongPtrW(view,GWLP_USERDATA));
-    if(state)state->Start(view,directory);
+    if(state){state->settingsDirectory=settingsDirectory;state->Start(view,directory);}
+}
+void SetTerminalFontSize(HWND view,int size) {
+    if(!view)return;
+    auto state=reinterpret_cast<View*>(GetWindowLongPtrW(view,GWLP_USERDATA));
+    if(state&&state->fontSize!=size){state->fontSize=size;state->Resize(view);InvalidateRect(view,nullptr,FALSE);}
 }
 void InsertTerminalPaths(HWND view,const std::vector<std::filesystem::path>& paths) {
     if(!view)return;

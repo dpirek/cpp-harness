@@ -15,7 +15,7 @@ The app stays named `chat.exe` and has an embedded `asInvoker` manifest, so it r
 
 Navigation and window controls use [Bootstrap Icons](https://icons.getbootstrap.com/) v1.13.1, embedded in the executable for offline use. The icon font is loaded privately in memory; no font installation or extra runtime files are required. Its MIT license and original assets are in `third_party/bootstrap-icons`, and the license is also embedded in the executable.
 
-The top-left header carries a Bootstrap chat icon as the app logo. The same icon is embedded in the executable for the Windows taskbar, Alt+Tab, and Explorer, with sizes from 16 to 256 pixels. Regenerate `resources/app.ico` with `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-app-icon.ps1` when changing the logo. Click the sidebar icon at the top of the left column, above New chat, or press **Ctrl+B**, to switch between the expanded navigation and a 72 DIP icon rail. New chat and Settings remain accessible in both modes, with hover labels on the icon buttons. Collapsing the sidebar gives the conversation and composer more room while retaining the current chat and draft.
+The top-left header carries a Bootstrap chat icon as the app logo. The same icon is embedded in the executable for the Windows taskbar, Alt+Tab, and Explorer, with sizes from 16 to 256 pixels. Regenerate `resources/app.ico` with `powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-app-icon.ps1` when changing the logo. The left navigation is a fixed 72 DIP icon rail with hover labels.
 
 Settings, MCP settings, and message dialogs use square window corners and the main window's custom 48 DIP dark header, Bootstrap close icon, and continuous 1px divider. Drag the header to move a modal; its close button cancels the dialog (or declines a confirmation).
 
@@ -76,7 +76,7 @@ New chat clears history and cancels the current operation. Completed filesystem 
 
 Open **Settings > System Prompt** to edit the model?s system instructions. **Restore default** restores the built-in instructions in the editor; **Save** applies changes to subsequent runs, and **Cancel** discards edits. An empty prompt is allowed.
 
-The main window can be resized down to 360 DIP wide (half the previous minimum); the sidebar automatically uses its compact rail below 720 DIP.
+The main window can be resized down to 360 DIP wide.
 
 ## Computer control
 
@@ -199,7 +199,7 @@ Responses support fenced code blocks with preserved indentation, monospace text,
 
 ## Local chat history and workspaces
 
-Conversations, tool results, sent attachments, and text drafts are stored in `chat-history.json` beside `mcp-servers.json` and provider settings. The latest active chat is restored on startup. Select a conversation in the sidebar (or the **Chats** menu on the compact rail) to continue it; switching chats stops an active run. New chat preserves earlier conversations. Hover over a sidebar history item and click its trash icon to delete that saved conversation. Deleting the active chat opens another saved chat or a new blank chat. Workspace files are kept. History is written through a temporary JSON file and replaced atomically. If existing history cannot be read, the app reports the error and leaves that file unchanged.
+Conversations, tool results, sent attachments, and text drafts are stored in `chat-history.json` beside `mcp-servers.json` and provider settings. The latest active chat is restored on startup. Open **Chats** in the left navigation and select a conversation to continue it. Switching chats stops an active run. New chat preserves earlier conversations. Right-click a conversation in the Chats panel and choose **Delete chat** to remove it. Deleting the active chat opens another saved chat or a new blank chat. Workspace files are kept. History is written through a temporary JSON file and replaced atomically. If existing history cannot be read, the app reports the error and leaves that file unchanged.
 
 Each chat gets a unique five-character alphanumeric ID and defaults to a `.workspace/<ID>/` directory beside the settings files. Use **Open workspace** in the sidebar and click **Select Folder** to save a different workspace for that chat. PowerShell commands and local MCP servers start in the workspace. Tool access remains governed by your Windows permissions; the workspace is a working directory, not a filesystem sandbox. History and attachments are local JSON data, not encrypted; the history file and workspace directories are excluded from Git.
 
@@ -209,6 +209,6 @@ Use **Settings → Tool Access** to enable or disable PowerShell, Computer, and 
 
 Under **Settings → Computer Control**, turn on **Keep awake** and save to move the pointer one pixel after each 20 seconds of mouse inactivity while the app is running.
 
-The app saves window position, restored size, maximized state, the sidebar preference, and the last viewed Settings tab in `window-state.json` beside the other settings. Startup restores the window within an available monitor’s work area. A window closed while minimized reopens normally, or maximized if that was its prior state. The taskbar icon uses a transparent background.
+The app saves window position, restored size, maximized state, the workspace panel state, shared left panel width, and the last viewed Settings tab in `window-state.json` beside the other settings. Startup restores the window within an available monitor’s work area. A window closed while minimized reopens normally, or maximized if that was its prior state. The taskbar icon uses a transparent background.
 
 The prompt supports mouse selection and a right-click editing menu, plus Ctrl+A/C/X/V/Z for select all, copy, cut, paste, and undo. Up recalls earlier sent prompts in the current chat; Down moves forward and restores the unsent draft after the newest prompt. Editing a recalled prompt starts a new draft. Shift+Up/Down and Ctrl+Up/Down retain normal text selection/navigation.

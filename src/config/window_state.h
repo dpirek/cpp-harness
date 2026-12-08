@@ -10,14 +10,13 @@
 namespace chat {
 struct WorkspaceView {
     bool visible=false;
-    int width=252;
+    int width=252; // Preferred width shared by the left panels.
     std::filesystem::path root;
     std::set<std::filesystem::path> expanded;
 };
 struct WindowState {
     RECT normal;
     bool maximized=false;
-    bool sidebarExpanded=true;
     int settingsTab=105;
     WorkspaceView workspace;
 };
@@ -39,7 +38,7 @@ inline std::optional<WindowState> LoadWindowState(const std::filesystem::path& d
         auto coordinate=[&](const char* name){const auto& value=json.at(name);if(!value.is_number_integer()||value < -1000000||value > 1000000)throw std::runtime_error("Invalid window bounds.");return value.get<LONG>();};
         RECT rect{coordinate("left"),coordinate("top"),coordinate("right"),coordinate("bottom")};
         if(rect.right<=rect.left||rect.bottom<=rect.top)return {};
-        WindowState state{rect,json.at("maximized").get<bool>(),json.value("sidebar_expanded",true),json.value("settings_tab",105)};
+        WindowState state{rect,json.at("maximized").get<bool>(),json.value("settings_tab",105)};
         const auto workspace=json.find("workspace_view");
         if(workspace!=json.end()&&workspace->is_object()) {
             const auto visible=workspace->find("visible");
@@ -58,7 +57,7 @@ inline std::optional<WindowState> LoadWindowState(const std::filesystem::path& d
         return state;
     }catch(...){return {};}
 }
-inline void SaveWindowState(const std::filesystem::path& directory,HWND window,bool sidebarExpanded,int settingsTab,const WorkspaceView& workspace) {
+inline void SaveWindowState(const std::filesystem::path& directory,HWND window,int settingsTab,const WorkspaceView& workspace) {
     WINDOWPLACEMENT placement{sizeof(placement)};
     if(!GetWindowPlacement(window,&placement))throw std::runtime_error("Could not read window position.");
     const bool minimized=IsIconic(window)!=FALSE,zoomed=IsZoomed(window)!=FALSE;
@@ -74,7 +73,7 @@ inline void SaveWindowState(const std::filesystem::path& directory,HWND window,b
     }
     bool maximized=zoomed||(minimized&&(placement.flags&WPF_RESTORETOMAXIMIZED));
     auto json=nlohmann::json{{"version",1},{"left",rect.left},{"top",rect.top},{"right",rect.right},{"bottom",rect.bottom},{"maximized",maximized},
-        {"sidebar_expanded",sidebarExpanded},{"settings_tab",settingsTab}};
+        {"settings_tab",settingsTab}};
     auto expanded=nlohmann::json::array();
     for(const auto& path:workspace.expanded)expanded.push_back(path.u8string());
     json["workspace_view"]={{"visible",workspace.visible},{"width",workspace.width},{"root",workspace.root.u8string()},{"expanded",std::move(expanded)}};
