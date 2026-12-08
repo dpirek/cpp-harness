@@ -403,22 +403,18 @@ void StyleWorkspaceTree() {
         auto screen=GetDC(workspaceTree);auto dc=CreateCompatibleDC(screen);
         auto bitmap=CreateCompatibleBitmap(screen,size,size);
         if(dc&&bitmap) {
-            auto previous=SelectObject(dc,bitmap);
-            Fill(dc,{0,0,size,size},mask);
-            POINT folder[]{{Px(2),Px(5)},{Px(6),Px(5)},{Px(8),Px(7)},{Px(16),Px(7)},
-                {Px(16),Px(14)},{Px(2),Px(14)},{Px(2),Px(5)}};
-            auto pen=CreatePen(PS_SOLID,Px(1),RGB(203,171,112));auto oldPen=SelectObject(dc,pen);
-            Polyline(dc,folder,static_cast<int>(std::size(folder)));
-            SelectObject(dc,oldPen);DeleteObject(pen);
-            SelectObject(dc,previous);ImageList_AddMasked(icons,bitmap,mask);
-            SelectObject(dc,bitmap);
-            Fill(dc,{0,0,size,size},mask);
-            POINT file[]{{Px(4),Px(3)},{Px(11),Px(3)},{Px(14),Px(6)},{Px(14),Px(15)},
-                {Px(4),Px(15)},{Px(4),Px(3)}};
-            pen=CreatePen(PS_SOLID,Px(1),RGB(160,174,188));oldPen=SelectObject(dc,pen);
-            Polyline(dc,file,static_cast<int>(std::size(file)));
-            SelectObject(dc,oldPen);DeleteObject(pen);
-            SelectObject(dc,previous);ImageList_AddMasked(icons,bitmap,mask);
+            auto font=CreateFontW(-Px(16),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,
+                DEFAULT_CHARSET,0,0,NONANTIALIASED_QUALITY,0,L"bootstrap-icons");
+            // The transparent folder slot keeps the native tree's layout consistent.
+            for(int i=0;font&&i<2;++i) {
+                auto previous=SelectObject(dc,bitmap);
+                Fill(dc,{0,0,size,size},mask);
+                if(i==WorkspaceFileIcon)Text(dc,L"\uf392",{0,0,size,size},font,RGB(160,174,188),
+                    DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
+                SelectObject(dc,previous);
+                ImageList_AddMasked(icons,bitmap,mask);
+            }
+            if(font)DeleteObject(font);
         }
         if(bitmap)DeleteObject(bitmap);
         if(dc)DeleteDC(dc);
@@ -430,8 +426,19 @@ void StyleWorkspaceTree() {
         }else ImageList_Destroy(icons);
     }
     SendMessageW(workspaceTree,WM_SETFONT,reinterpret_cast<WPARAM>(smallFont),FALSE);
-    TreeView_SetIndent(workspaceTree,Px(18));
+    TreeView_SetIndent(workspaceTree,Px(12));
     TreeView_SetItemHeight(workspaceTree,Px(24));
+}
+int WorkspaceRowStart(const RECT& label) {
+    return label.left-(workspaceIcons?Px(18):0)-static_cast<int>(TreeView_GetIndent(workspaceTree));
+}
+bool WorkspaceFileHit(HTREEITEM item,const TVHITTESTINFO& hit) {
+    if(hit.flags&(TVHT_ONITEM|TVHT_ONITEMRIGHT))return true;
+    if(!item||!(hit.flags&TVHT_ONITEMINDENT))return false;
+    TVITEMW data{};data.hItem=item;data.mask=TVIF_IMAGE;
+    RECT label{};
+    return TreeView_GetItem(workspaceTree,&data)&&data.iImage==WorkspaceFileIcon&&
+        TreeView_GetItemRect(workspaceTree,item,&label,TRUE)&&hit.pt.x>=WorkspaceRowStart(label);
 }
 LRESULT DrawWorkspaceTree(NMTVCUSTOMDRAW& draw) {
     if(draw.nmcd.dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
@@ -448,18 +455,18 @@ LRESULT DrawWorkspaceTree(NMTVCUSTOMDRAW& draw) {
     const bool selected=item==TreeView_GetSelection(workspaceTree);
     Fill(dc,{0,label.top,client.right,label.bottom},selected?RGB(48,59,69):Background);
     const int centerY=(label.top+label.bottom)/2,iconWidth=workspaceIcons?Px(18):0;
-    if(workspaceIcons)ImageList_Draw(workspaceIcons,data.iImage,dc,label.left-iconWidth,centerY-Px(9),ILD_TRANSPARENT);
+    const int rowStart=WorkspaceRowStart(label);
+    const bool file=data.iImage==WorkspaceFileIcon;
+    const int iconLeft=rowStart-Px(2);
+    if(file&&workspaceIcons)ImageList_Draw(workspaceIcons,data.iImage,dc,iconLeft,centerY-Px(9),ILD_TRANSPARENT);
     if(data.cChildren) {
-        int x=label.left-iconWidth-TreeView_GetIndent(workspaceTree)/2;
-        if(data.state&TVIS_EXPANDED) {
-            Line(dc,x-Px(3),centerY-Px(2),x,centerY+Px(1),Muted);
-            Line(dc,x,centerY+Px(1),x+Px(4),centerY-Px(3),Muted);
-        }else {
-            Line(dc,x-Px(2),centerY-Px(3),x+Px(1),centerY,Muted);
-            Line(dc,x+Px(1),centerY,x-Px(3),centerY+Px(4),Muted);
-        }
+        int x=rowStart+Px(7);
+        Text(dc,data.state&TVIS_EXPANDED?L"\uf282":L"\uf285",
+            {x-Px(7),label.top,x+Px(7),label.bottom},captionIconFont,Muted,
+            DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     }
-    Text(dc,name,{label.left+Px(1),label.top,client.right-Px(5),label.bottom},smallFont,Ink,
+    const int textLeft=(file?iconLeft+iconWidth+Px(1):std::max(rowStart+Px(16),static_cast<int>(label.left)-iconWidth))+Px(3);
+    Text(dc,name,{textLeft,label.top,client.right-Px(5),label.bottom},smallFont,Ink,
         DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
     return CDRF_SKIPDEFAULT;
 }
@@ -1228,9 +1235,9 @@ LRESULT CALLBACK SettingsScrollProc(HWND window,UINT message,WPARAM wParam,LPARA
                 for(int end=0;end<2;++end) {
                     int x=vertical?(track.left+track.right)/2:end?track.right-info.dxyLineButton/2:track.left+info.dxyLineButton/2;
                     int y=vertical?(end?track.bottom-info.dxyLineButton/2:track.top+info.dxyLineButton/2):(track.top+track.bottom)/2;
-                    int direction=end?1:-1,d=Px(3);
-                    if(vertical){Line(dc,x-d,y-direction*d/2,x,y+direction*d/2,Muted);Line(dc,x,y+direction*d/2,x+d,y-direction*d/2,Muted);}
-                    else{Line(dc,x-direction*d/2,y-d,x+direction*d/2,y,Muted);Line(dc,x+direction*d/2,y,x-direction*d/2,y+d,Muted);}
+                    const wchar_t* glyph=vertical?(end?L"\uf282":L"\uf286"):(end?L"\uf285":L"\uf284");
+                    Text(dc,glyph,{x-Px(8),y-Px(8),x+Px(8),y+Px(8)},captionIconFont,Muted,
+                        DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
                 }
             }
             ReleaseDC(window,dc);
@@ -1255,8 +1262,8 @@ LRESULT CALLBACK SettingsComboProc(HWND window,UINT message,WPARAM wParam,LPARAM
             COMBOBOXINFO info{sizeof(info)};
             if(GetComboBoxInfo(window,&info)) {
                 FillRect(dc,&info.rcButton,brush);
-                int x=(info.rcButton.left+info.rcButton.right)/2,y=(info.rcButton.top+info.rcButton.bottom)/2;
-                Line(dc,x-4,y-2,x,y+2,Muted);Line(dc,x,y+2,x+4,y-2,Muted);
+                Text(dc,L"\uf282",info.rcButton,captionIconFont,Muted,
+                    DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
             }
             DeleteObject(brush);ReleaseDC(window,dc);
         }
@@ -1332,8 +1339,7 @@ LRESULT CALLBACK SettingsCheckboxProc(HWND window,UINT message,WPARAM wParam,LPA
         RECT box{0,top,Px(20),top+Px(20)};
         Round(dc,box,checked&&enabled?Ink:PtInRect(&rect,pointer)?Muted:RGB(85,85,85),Px(5));
         if(checked) {
-            Line(dc,Px(5),top+Px(10),Px(9),top+Px(14),Background,Px(2));
-            Line(dc,Px(9),top+Px(14),Px(15),top+Px(6),Background,Px(2));
+            Text(dc,L"\uf633",box,captionIconFont,Background,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
         }else{InflateRect(&box,-Px(1),-Px(1));Round(dc,box,Surface,Px(4));}
         rect.left=Px(32);
         Text(dc,ControlText(GetParent(window),GetDlgCtrlID(window)),rect,bodyFont,enabled?Ink:Muted,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
@@ -1630,6 +1636,22 @@ void OpenSettings() {
     dialog.dialog.cx=326;dialog.dialog.cy=238;
     if(DialogBoxIndirectParamW(GetModuleHandleW(nullptr),&dialog.dialog,app,SettingsTabsProc,0)==-1)
         ShowModalMessage(app,L"Could not open the settings window.",L"Settings",MB_OK|MB_ICONERROR);
+}
+void AttachFiles(const std::vector<std::filesystem::path>& paths) {
+    std::wstring errors;
+    for(const auto& path:paths) {
+        try {
+            if(pendingAttachments.size()>=8)throw std::runtime_error("Attach up to 8 files per message.");
+            auto attachment=chat::LoadAttachment(path);
+            size_t total=attachment.bytes;
+            for(const auto& item:pendingAttachments)total+=item.bytes;
+            for(const auto& historyMessage:apiHistory)for(const auto& item:historyMessage.attachments)total+=item.bytes;
+            if(total>32*1024*1024)throw std::runtime_error("Attachment context is limited to 32 MiB per conversation. Start a new chat or remove pending attachments.");
+            pendingAttachments.push_back(std::move(attachment));
+        }catch(const std::exception& error){errors+=path.filename().wstring()+L": "+chat::Wide(error.what())+L"\n";}
+    }
+    Layout();SetFocus(input);
+    if(!errors.empty())ShowModalMessage(app,errors.c_str(),L"Attachments",MB_OK|MB_ICONINFORMATION);
 }
 void Send() {
     if(busy)return;
@@ -2175,7 +2197,7 @@ void Paint(HDC dc) {
                 label.resize(label.size()-completedLength);
             constexpr UINT flags=DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX;
             int textTop=top+Px(4);
-            Text(dc,message.stepExpanded?L"\u25be":L"\u25b8",{left+Px(8),textTop,left+Px(24),row.bottom},smallFont,Muted,flags);
+            Text(dc,message.stepExpanded?L"\uf229":L"\uf231",{left+Px(8),textTop,left+Px(24),row.bottom},captionIconFont,Muted,flags);
             SelectObject(dc,smallFont);SIZE extent{};
             GetTextExtentPoint32W(dc,usage.c_str(),static_cast<int>(usage.size()),&extent);
             int usageLeft=std::max(left+Px(24),static_cast<int>(row.right)-Px(10)-static_cast<int>(extent.cx));
@@ -2222,37 +2244,17 @@ void DrawButton(const DRAWITEMSTRUCT& item) {
     if(clearAttachments) {
         Text(dc,L"\uf659",rect,captionIconFont,Ink,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     } else if(send) {
-        if(busy) {
-            RECT stop{Px(10),Px(10),rect.right-Px(10),rect.bottom-Px(10)};Fill(dc,stop,Ink);
-        } else {
-            // Right-pointing paper plane, drawn at the current DPI.
-            POINT plane[]{{Px(7),Px(6)},{Px(26),Px(16)},{Px(7),Px(26)},{Px(11),Px(16)}};
-            auto brush=CreateSolidBrush(Ink);auto oldBrush=SelectObject(dc,brush);auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
-            Polygon(dc,plane,4);SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(brush);
-        }
+        // stop-fill, send-fill
+        Text(dc,busy?L"\uf592":L"\uf6b9",rect,navIconFont,Ink,
+            DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     } else if(toggle) {
         Text(dc,item.CtlID==2?L"\uf3e5":L"\uf45d",rect,navIconFont,Ink,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     } else if(!caption) {
         RECT icon=sidebarWide?RECT{Px(Space),0,Px(Space+20),rect.bottom}:rect;
-        if(item.CtlID==8||picker) {
-            int x=(icon.left+icon.right)/2,y=(icon.top+icon.bottom)/2;
-            POINT folder[]{{x-Px(10),y-Px(7)},{x-Px(3),y-Px(7)},{x,y-Px(4)},{x+Px(10),y-Px(4)},{x+Px(10),y+Px(7)},{x-Px(10),y+Px(7)},{x-Px(10),y-Px(7)}};
-            auto pen=CreatePen(PS_SOLID,std::max(1,Px(1)),Ink);auto oldPen=SelectObject(dc,pen);Polyline(dc,folder,7);SelectObject(dc,oldPen);DeleteObject(pen);
-            Line(dc,x-Px(10),y-Px(1),x+Px(10),y-Px(1),Ink,std::max(1,Px(1)));
-            if(picker) {
-                Line(dc,x-Px(3),y+Px(3),x+Px(4),y+Px(3),Ink,std::max(1,Px(1)));
-                Line(dc,x,y,x,y+Px(7),Ink,std::max(1,Px(1)));
-            }
-        }else if(terminal) {
-            int x=(icon.left+icon.right)/2,y=(icon.top+icon.bottom)/2;
-            auto pen=CreatePen(PS_SOLID,Px(1),Ink);auto previous=SelectObject(dc,pen);
-            auto brush=SelectObject(dc,GetStockObject(NULL_BRUSH));
-            Rectangle(dc,x-Px(10),y-Px(7),x+Px(11),y+Px(8));
-            POINT chevron[]{{x-Px(6),y-Px(3)},{x-Px(2),y},{x-Px(6),y+Px(3)}};
-            Polyline(dc,chevron,3);
-            SelectObject(dc,brush);SelectObject(dc,previous);DeleteObject(pen);
-            Line(dc,x+Px(1),y+Px(3),x+Px(7),y+Px(3),Ink,Px(1));
-        }else Text(dc,watch?L"\uf341":item.CtlID==9?L"\uf264":L"\uf64d",icon,navIconFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
+        // folder-plus, folder, terminal, eye, chat, plus-lg
+        const wchar_t* glyph=picker?L"\uf3d3":item.CtlID==8?L"\uf3d7":terminal?L"\uf5c3":
+            watch?L"\uf341":item.CtlID==9?L"\uf264":L"\uf64d";
+        Text(dc,glyph,icon,navIconFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
         if(sidebarWide&&!picker)Text(dc,watch?(watchEnabled?L"Stop watch mode":L"Watch mode"):item.CtlID==8?L"Workspace":terminal?L"Terminal":L"New chat",{Px(Space+32),0,rect.right-Px(Space),rect.bottom},bodyFont,Ink,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
         if(!picker) {
             Line(dc,rect.left,rect.bottom-1,rect.right,rect.bottom-1,Border);
@@ -2536,24 +2538,10 @@ void DrawPreviewButton(const DRAWITEMSTRUCT& item) {
     bool disabled=(item.itemState&ODS_DISABLED)!=0;
     Fill(dc,rect,!disabled&&PtInRect(&rect,cursor)?Surface:Background);
     COLORREF color=disabled?Border:Ink;
-    int x=(rect.left+rect.right)/2,y=(rect.top+rect.bottom)/2;
-    auto pen=CreatePen(PS_SOLID,Px(1),color);auto previous=SelectObject(dc,pen);
-    if(item.hwndItem==previewSave) {
-        POINT disk[]{{x-Px(8),y-Px(8)},{x+Px(5),y-Px(8)},{x+Px(8),y-Px(5)},
-            {x+Px(8),y+Px(8)},{x-Px(8),y+Px(8)},{x-Px(8),y-Px(8)}};
-        Polyline(dc,disk,static_cast<int>(std::size(disk)));
-        POINT label[]{{x-Px(4),y-Px(8)},{x-Px(4),y-Px(2)},{x+Px(4),y-Px(2)},{x+Px(4),y-Px(8)}};
-        Polyline(dc,label,static_cast<int>(std::size(label)));
-        POINT notch[]{{x-Px(4),y+Px(8)},{x-Px(4),y+Px(3)},{x+Px(4),y+Px(3)},{x+Px(4),y+Px(8)}};
-        Polyline(dc,notch,static_cast<int>(std::size(notch)));
-    }else if(previewDocument&&previewDocument->source) {
-        Text(dc,L"\uf341",rect,navIconFont,color,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
-    }else {
-        POINT pencil[]{{x-Px(8),y+Px(8)},{x-Px(6),y+Px(2)},{x+Px(4),y-Px(8)},
-            {x+Px(8),y-Px(4)},{x-Px(2),y+Px(6)},{x-Px(8),y+Px(8)}};
-        Polyline(dc,pencil,static_cast<int>(std::size(pencil)));
-    }
-    SelectObject(dc,previous);DeleteObject(pen);
+    // floppy, eye, pencil
+    const wchar_t* glyph=item.hwndItem==previewSave?L"\uf7d8":
+        previewDocument&&previewDocument->source?L"\uf341":L"\uf4cb";
+    Text(dc,glyph,rect,navIconFont,color,DT_SINGLELINE|DT_CENTER|DT_VCENTER|DT_NOPREFIX);
     if(item.itemState&ODS_FOCUS){InflateRect(&rect,-Px(3),-Px(3));DrawFocusRect(dc,&rect);}
 }
 }
@@ -2802,28 +2790,78 @@ LRESULT CALLBACK PreviewEditProc(HWND window,UINT message,WPARAM wParam,LPARAM l
         UpdatePreviewScrollbars();
     return result;
 }
+LRESULT CALLBACK FileDragProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
+    if(message==WM_NCHITTEST)return HTTRANSPARENT;
+    if(message==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+    if(message==WM_ERASEBKGND)return 1;
+    if(message==WM_PAINT) {
+        PAINTSTRUCT paint{};auto dc=BeginPaint(window,&paint);
+        RECT rect{};GetClientRect(window,&rect);
+        Fill(dc,rect,Border);
+        InflateRect(&rect,-1,-1);Fill(dc,rect,Surface);
+        if(workspaceIcons)ImageList_Draw(workspaceIcons,WorkspaceFileIcon,dc,Px(7),Px(4),ILD_TRANSPARENT);
+        wchar_t name[512]{};GetWindowTextW(window,name,static_cast<int>(std::size(name)));
+        Text(dc,name,{Px(29),rect.top,rect.right-Px(7),rect.bottom},smallFont,Ink,
+            DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        EndPaint(window,&paint);return 0;
+    }
+    return DefWindowProcW(window,message,wParam,lParam);
+}
+void MoveFileDragPreview(HWND& popup,const std::filesystem::path& path,POINT pointer) {
+    if(!popup) {
+        const auto name=path.filename().wstring();
+        auto dc=GetDC(app);auto oldFont=SelectObject(dc,smallFont);SIZE size{};
+        GetTextExtentPoint32W(dc,name.c_str(),static_cast<int>(name.size()),&size);
+        SelectObject(dc,oldFont);ReleaseDC(app,dc);
+        auto instance=GetModuleHandleW(nullptr);
+        WNDCLASSW cls{};cls.lpfnWndProc=FileDragProc;cls.lpszClassName=L"ChatFileDragPreview";cls.hInstance=instance;
+        RegisterClassW(&cls);
+        int width=std::clamp(static_cast<int>(size.cx)+Px(38),Px(72),Px(240));
+        popup=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,
+            cls.lpszClassName,name.c_str(),WS_POPUP,0,0,width,Px(27),app,nullptr,instance,nullptr);
+        if(!popup)return;
+        SetLayeredWindowAttributes(popup,0,240,LWA_ALPHA);
+    }
+    RECT rect{};GetWindowRect(popup,&rect);
+    int width=rect.right-rect.left,height=rect.bottom-rect.top;
+    int x=pointer.x+Px(12),y=pointer.y+Px(16);
+    MONITORINFO monitor{sizeof(monitor)};
+    if(GetMonitorInfoW(MonitorFromPoint(pointer,MONITOR_DEFAULTTONEAREST),&monitor)) {
+        if(x+width>monitor.rcWork.right)x=pointer.x-Px(12)-width;
+        if(y+height>monitor.rcWork.bottom)y=pointer.y-Px(12)-height;
+    }
+    SetWindowPos(popup,HWND_TOPMOST,x,y,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_SHOWWINDOW);
+}
+enum class FileDropTarget {None,Chat,Terminal};
+FileDropTarget WorkspaceDropTarget(POINT screenPoint) {
+    auto hit=WindowFromPoint(screenPoint);
+    if(terminalActive&&terminalWindow&&hit==terminalWindow)return FileDropTarget::Terminal;
+    if(previewActive||terminalActive||workspaceOnly||!(hit==app||IsChild(app,hit)))return FileDropTarget::None;
+    ScreenToClient(app,&screenPoint);
+    RECT chatArea{workspaceRight,Px(Header),layout.client.right,layout.client.bottom};
+    return PtInRect(&chatArea,screenPoint)?FileDropTarget::Chat:FileDropTarget::None;
+}
 LRESULT CALLBACK WorkspaceTreeProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam,UINT_PTR,DWORD_PTR) {
     static std::filesystem::path draggedFile;
     static POINT dragStart{};
-    static bool dragging=false;
-    auto overTerminal=[&](POINT point) {
-        ClientToScreen(window,&point);
-        return terminalActive&&terminalWindow&&WindowFromPoint(point)==terminalWindow;
-    };
+    static HWND dragPreview=nullptr;
+    static bool dragging=false,dragCancelled=false;
+    auto hideDragPreview=[&] {if(dragPreview){DestroyWindow(dragPreview);dragPreview=nullptr;}};
     if(message==WM_LBUTTONDOWN) {
-        draggedFile.clear();dragging=false;
-        if(terminalActive) {
-            TVHITTESTINFO hit{};hit.pt={GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
-            auto item=TreeView_HitTest(window,&hit);
-            auto entry=workspaceNodes.find(item);
-            std::error_code error;
-            if((hit.flags&(TVHT_ONITEM|TVHT_ONITEMRIGHT))&&entry!=workspaceNodes.end()&&
-                std::filesystem::is_regular_file(entry->second.path,error)) {
-                draggedFile=entry->second.path;dragStart=hit.pt;
-            }
+        hideDragPreview();draggedFile.clear();dragging=false;dragCancelled=false;
+        TVHITTESTINFO hit{};hit.pt={GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+        auto item=TreeView_HitTest(window,&hit);
+        auto entry=workspaceNodes.find(item);
+        std::error_code error;
+        if(WorkspaceFileHit(item,hit)&&entry!=workspaceNodes.end()&&
+            std::filesystem::is_regular_file(entry->second.path,error)) {
+            draggedFile=entry->second.path;dragStart=hit.pt;
         }
         auto result=DefSubclassProc(window,message,wParam,lParam);
-        if(!draggedFile.empty())SetCapture(window);
+        if(!draggedFile.empty()) {
+            if((hit.flags&TVHT_ONITEMINDENT)&&TreeView_GetSelection(window)!=item)TreeView_SelectItem(window,item);
+            SetCapture(window);
+        }
         return result;
     }
     if(message==WM_MOUSEMOVE&&!draggedFile.empty()&&(wParam&MK_LBUTTON)) {
@@ -2831,21 +2869,37 @@ LRESULT CALLBACK WorkspaceTreeProc(HWND window,UINT message,WPARAM wParam,LPARAM
         dragging=dragging||std::abs(point.x-dragStart.x)>=GetSystemMetricsForDpi(SM_CXDRAG,dpi)||
             std::abs(point.y-dragStart.y)>=GetSystemMetricsForDpi(SM_CYDRAG,dpi);
         if(dragging) {
-            SetCursor(LoadCursorW(nullptr,overTerminal(point)?IDC_HAND:IDC_NO));
+            ClientToScreen(window,&point);
+            auto target=WorkspaceDropTarget(point);
+            MoveFileDragPreview(dragPreview,draggedFile,point);
+            SetCursor(LoadCursorW(nullptr,target==FileDropTarget::None?IDC_NO:IDC_ARROW));
             return 0;
         }
     }
-    if(message==WM_CAPTURECHANGED){draggedFile.clear();dragging=false;}
+    if(message==WM_CAPTURECHANGED||message==WM_CANCELMODE||message==WM_NCDESTROY) {
+        dragCancelled=dragCancelled||dragging;draggedFile.clear();dragging=false;hideDragPreview();
+    }
+    if(message==WM_KEYDOWN&&wParam==VK_ESCAPE&&dragging) {
+        dragCancelled=true;dragging=false;draggedFile.clear();hideDragPreview();
+        if(GetCapture()==window)ReleaseCapture();
+        return 0;
+    }
     if(message==WM_LBUTTONUP) {
         TVHITTESTINFO hit{};hit.pt={GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
         auto item=TreeView_HitTest(window,&hit);
         auto path=std::move(draggedFile);draggedFile.clear();
-        const bool drop=dragging;dragging=false;
+        const bool drop=dragging;dragging=false;hideDragPreview();
         auto result=DefSubclassProc(window,message,wParam,lParam);
         if(!path.empty()&&GetCapture()==window)ReleaseCapture();
-        if(drop) {
-            if(overTerminal(hit.pt))chat::InsertTerminalPaths(terminalWindow,{path});
-        }else if((hit.flags&(TVHT_ONITEM|TVHT_ONITEMRIGHT))&&item==TreeView_GetSelection(window))OpenWorkspacePreview(item);
+        if(!dragCancelled) {
+            if(drop) {
+                ClientToScreen(window,&hit.pt);
+                auto target=WorkspaceDropTarget(hit.pt);
+                if(target==FileDropTarget::Terminal)chat::InsertTerminalPaths(terminalWindow,{path});
+                if(target==FileDropTarget::Chat)AttachFiles({path});
+            }else if(WorkspaceFileHit(item,hit)&&item==TreeView_GetSelection(window))OpenWorkspacePreview(item);
+        }
+        dragCancelled=false;
         return result;
     }
     auto result=DefSubclassProc(window,message,wParam,lParam);
@@ -3035,23 +3089,13 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             }
         }
         struct DropGuard {HDROP value;~DropGuard(){DragFinish(value);}} guard{drop};
-        std::wstring errors;
+        std::vector<std::filesystem::path> paths;
         UINT count=DragQueryFileW(drop,0xffffffff,nullptr,0);
         for(UINT i=0;i<count;++i) {
-            UINT length=DragQueryFileW(drop,i,nullptr,0);std::wstring path(length+1,L'\0');
-            DragQueryFileW(drop,i,path.data(),length+1);path.resize(length);
-            try {
-                if(pendingAttachments.size()>=8)throw std::runtime_error("Attach up to 8 files per message.");
-                auto attachment=chat::LoadAttachment(path);
-                size_t total=attachment.bytes;
-                for(const auto& item:pendingAttachments)total+=item.bytes;
-                for(const auto& historyMessage:apiHistory)for(const auto& item:historyMessage.attachments)total+=item.bytes;
-                if(total>32*1024*1024)throw std::runtime_error("Attachment context is limited to 32 MiB per conversation. Start a new chat or remove pending attachments.");
-                pendingAttachments.push_back(std::move(attachment));
-            } catch(const std::exception& error) {errors+=std::filesystem::path(path).filename().wstring()+L": "+chat::Wide(error.what())+L"\n";}
+            UINT length=DragQueryFileW(drop,i,nullptr,0);std::wstring path(static_cast<size_t>(length)+1,L'\0');
+            if(DragQueryFileW(drop,i,path.data(),length+1)){path.resize(length);paths.emplace_back(std::move(path));}
         }
-        Layout();SetFocus(input);
-        if(!errors.empty())ShowModalMessage(window,errors.c_str(),L"Attachments",MB_OK|MB_ICONINFORMATION);
+        AttachFiles(paths);
         return 0;
     }
     case WM_APP+1: {

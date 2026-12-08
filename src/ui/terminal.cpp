@@ -331,6 +331,7 @@ struct View {
     bool exited=false,skipChar=false;
     ~View(){if(font)DeleteObject(font);if(heading)DeleteObject(heading);}
     int Px(int value)const{return MulDiv(value,dpi,96);}
+    int OutputTop()const{return header+padding;}
     void Resize(HWND window) {
         auto nextDpi=GetDpiForWindow(window);
         if(!font||static_cast<UINT>(dpi)!=nextDpi) {
@@ -348,7 +349,7 @@ struct View {
         }
         RECT rect{};GetClientRect(window,&rect);
         int columns=std::clamp(static_cast<int>(rect.right-2*padding)/cellWidth,2,512);
-        int rows=std::clamp(static_cast<int>(rect.bottom-header-padding)/lineHeight,2,200);
+        int rows=std::clamp(static_cast<int>(rect.bottom-OutputTop()-padding)/lineHeight,2,200);
         if(columns==screen.Columns()&&rows==screen.Rows())return;
         screen.Resize(columns,rows);
         if(process&&!exited)process->Resize({static_cast<SHORT>(columns),static_cast<SHORT>(rows)});
@@ -401,7 +402,7 @@ struct View {
             SetDCBrushColor(dc,Border);FillRect(dc,&divider,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             SelectObject(dc,font);
             for(int line=0;line<screen.Rows();++line) {
-                auto y=header+line*lineHeight;
+                auto y=OutputTop()+line*lineHeight;
                 if(y>=rect.bottom)break;
                 const auto& row=screen.Line(line);
                 for(size_t start=0;start<row.size();) {
@@ -417,7 +418,7 @@ struct View {
                 }
             }
             if(!exited&&!screen.scroll&&screen.cursor&&GetFocus()==window) {
-                auto cursor=screen.Cursor();int x=padding+cursor.x*cellWidth,y=header+cursor.y*lineHeight;
+                auto cursor=screen.Cursor();int x=padding+cursor.x*cellWidth,y=OutputTop()+cursor.y*lineHeight;
                 RECT caret{x,y,x+Px(2),y+lineHeight-Px(2)};
                 SetDCBrushColor(dc,Fore);FillRect(dc,&caret,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
             }
