@@ -1,6 +1,7 @@
 #include "client/model_list.h"
 #include "client/provider_error.h"
 #include "tools/computer_tool.h"
+#include "tools/workspace_file.h"
 #include "client/chat_client.h"
 #include "common/text_encoding.h"
 #include "client/stream_decoder.h"
@@ -139,6 +140,7 @@ std::string BuildPayload(const Config& config, const std::vector<Message>& messa
     }}};
     auto tools=Json::array();
     if(!config.watchMode&&config.toolAccess.powershell)tools.push_back(tool);
+    if(!config.watchMode&&config.toolAccess.workspaceFiles&&config.workspaceFilesAvailable)tools.push_back(WorkspaceFileDefinition());
     if(config.toolAccess.computer)tools.push_back(Json::parse(ComputerDefinition()));
     if(!config.watchMode&&config.toolAccess.mcp)for(const auto& definition:config.extraTools)tools.push_back(Json::parse(definition));
     Json payload{{"model", config.model}, {"messages", history}, {"stream", true}, {"stream_options",{{"include_usage",true}}}};

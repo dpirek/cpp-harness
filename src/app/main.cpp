@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <future>
 #include <map>
@@ -32,6 +33,7 @@
 #include "common/text_encoding.h"
 #include "tools/mcp_client.h"
 #include "tools/computer_tool.h"
+#include "tools/workspace_file.h"
 #include "config/chat_history.h"
 #include "config/window_state.h"
 #include "config/terminal_settings.h"
@@ -71,7 +73,7 @@ HWND app,input,newButton,settingsButton,sendButton,clearAttachmentsButton,navToo
 HFONT bodyFont,labelFont,smallFont,stepFont,codeFont,navIconFont,captionIconFont;
 HANDLE iconFontResource=nullptr;
 std::map<std::pair<int,unsigned>,HFONT> markdownFonts;
-struct ResponseLink {RECT rect;std::wstring href;};
+struct ResponseLink {RECT rect;std::wstring href;bool workspace=false;};
 std::vector<ResponseLink> responseLinks;
 using TextPosition=std::pair<size_t,size_t>;
 struct TextGlyph {RECT rect;std::wstring text;TextPosition position;};
@@ -1458,6 +1460,7 @@ constexpr int WatchIntervalField=601;
 constexpr int ToolAccessTab=121;
 constexpr int TerminalSettingsTab=122,TerminalEnvironmentField=801,TerminalFontField=802;
 constexpr int PowerShellAccess=701,ComputerAccess=702,McpAccess=703;
+constexpr int WorkspaceFileAccess=704;
 constexpr int SettingsTabs[]={105,106,107,110,WatchSettingsTab,ToolAccessTab,TerminalSettingsTab};
 const wchar_t* SettingsTabLabel(int id) {
     switch(id) {
@@ -1489,7 +1492,8 @@ INT_PTR CALLBACK WatchSettingsProc(HWND window,UINT message,WPARAM,LPARAM) {
     return TRUE;
 }
 chat::ToolAccess ReadToolAccess(HWND page) {
-    return {IsDlgButtonChecked(page,PowerShellAccess)==BST_CHECKED,IsDlgButtonChecked(page,ComputerAccess)==BST_CHECKED,IsDlgButtonChecked(page,McpAccess)==BST_CHECKED};
+    return {IsDlgButtonChecked(page,PowerShellAccess)==BST_CHECKED,IsDlgButtonChecked(page,ComputerAccess)==BST_CHECKED,
+        IsDlgButtonChecked(page,McpAccess)==BST_CHECKED,IsDlgButtonChecked(page,WorkspaceFileAccess)==BST_CHECKED};
 }
 INT_PTR CALLBACK ToolAccessSettingsProc(HWND window,UINT message,WPARAM,LPARAM) {
     if(message!=WM_INITDIALOG)return FALSE;
@@ -1505,10 +1509,12 @@ INT_PTR CALLBACK ToolAccessSettingsProc(HWND window,UINT message,WPARAM,LPARAM) 
     control(L"BUTTON",L"PowerShell",checkbox,PowerShellAccess,64,592,32);
     control(L"BUTTON",L"Computer (screenshots, mouse, and keyboard)",checkbox,ComputerAccess,108,592,32);
     control(L"BUTTON",L"MCP tools",checkbox,McpAccess,152,592,32);
+    control(L"BUTTON",L"Workspace file access (read, write, delete)",checkbox,WorkspaceFileAccess,196,592,32);
     CheckDlgButton(window,PowerShellAccess,access.powershell?BST_CHECKED:BST_UNCHECKED);
     CheckDlgButton(window,ComputerAccess,access.computer?BST_CHECKED:BST_UNCHECKED);
     CheckDlgButton(window,McpAccess,access.mcp?BST_CHECKED:BST_UNCHECKED);
-    control(L"STATIC",L"Watch mode requires Computer access.",0,0,208,592,24);
+    CheckDlgButton(window,WorkspaceFileAccess,access.workspaceFiles?BST_CHECKED:BST_UNCHECKED);
+    control(L"STATIC",L"Watch mode requires Computer access.",0,0,252,592,24);
     control(L"BUTTON",L"Save",WS_TABSTOP,IDOK,420,100,36);
     control(L"BUTTON",L"Cancel",WS_TABSTOP,IDCANCEL,464,96,36);
     return TRUE;
@@ -2022,6 +2028,72 @@ bool SafeResponseLink(const std::wstring& href) {
     if(href.find_first_of(L"\r\n\t")!=href.npos||href.find(L'\0')!=href.npos)return false;
     return _wcsnicmp(href.c_str(),L"https://",8)==0||_wcsnicmp(href.c_str(),L"http://",7)==0||_wcsnicmp(href.c_str(),L"mailto:",7)==0;
 }
+std::filesystem::path ResponseWorkspace() {
+    if(auto item=ActiveChat())
+        return item->workspace.empty()?configDirectory/L".workspace"/item->id:item->workspace;
+    return {};
+}
+std::wstring DecodeFileLink(const std::wstring& href) {
+    auto bytes=chat::Utf8(href);
+    auto hex=[](char c) {
+        if(c>='0'&&c<='9')return c-'0';
+        if(c>='a'&&c<='f')return c-'a'+10;
+        if(c>='A'&&c<='F')return c-'A'+10;
+        return -1;
+    };
+    std::string decoded;
+    for(size_t i=0;i<bytes.size();++i) {
+        if(bytes[i]=='%'&&i+2<bytes.size()) {
+            int high=hex(bytes[i+1]),low=hex(bytes[i+2]);
+            if(high>=0&&low>=0){decoded+=static_cast<char>(high*16+low);i+=2;continue;}
+        }
+        decoded+=bytes[i];
+    }
+    try{return chat::Wide(decoded);}catch(const std::exception&){return {};}
+}
+std::vector<chat::MdRun> WorkspaceResponseRuns(const std::vector<chat::MdRun>& runs) {
+    auto workspace=ResponseWorkspace();
+    std::vector<chat::MdRun> result;
+    for(auto run:runs) {
+        if((run.style&chat::MdImage)||SafeResponseLink(run.href)) {
+            result.push_back(std::move(run));continue;
+        }
+        if(run.style&chat::MdLink) {
+            auto path=DecodeFileLink(run.href);
+            if(chat::IsWorkspaceFile(workspace,path))run.href=std::move(path);
+            else {run.style&=~chat::MdLink;run.href.clear();}
+            result.push_back(std::move(run));continue;
+        }
+        if(run.style&chat::MdCode) {
+            if(chat::IsWorkspaceFile(workspace,run.text)){run.href=run.text;run.style|=chat::MdLink;}
+            result.push_back(std::move(run));continue;
+        }
+        constexpr std::wstring_view separators=L" \t\r\n\"<>|";
+        constexpr std::wstring_view leading=L"([{'‘“";
+        constexpr std::wstring_view trailing=L")]},;:.!'’”";
+        size_t copied=0;
+        for(size_t start=run.text.find_first_not_of(separators);start!=run.text.npos;) {
+            auto end=run.text.find_first_of(separators,start);
+            if(end==run.text.npos)end=run.text.size();
+            auto first=run.text.find_first_not_of(leading,start);
+            if(first<end) {
+                auto last=run.text.find_last_not_of(trailing,end-1);
+                if(last!=run.text.npos&&last>=first) {
+                    auto path=run.text.substr(first,last-first+1);
+                    auto hint=path.find_first_of(L"./\\",path.front()==L'.'?1:0);
+                    if(hint!=path.npos&&chat::IsWorkspaceFile(workspace,path)) {
+                        if(first>copied)result.push_back({run.text.substr(copied,first-copied),run.style,{}});
+                        result.push_back({path,run.style|chat::MdLink,path});
+                        copied=last+1;
+                    }
+                }
+            }
+            start=run.text.find_first_not_of(separators,end);
+        }
+        if(copied<run.text.size())result.push_back({run.text.substr(copied),run.style,{}});
+    }
+    return result;
+}
 int ChatImagePreview(HDC dc,const chat::MdRun& run,RECT rect,bool paint) {
     auto workspace=chat::ValidChatId(savedHistory.activeId)?configDirectory/L".workspace"/savedHistory.activeId:std::filesystem::path{};
     if(auto item=ActiveChat();item&&!item->workspace.empty())workspace=item->workspace;
@@ -2058,12 +2130,12 @@ int RichText(HDC dc,const std::vector<chat::MdRun>& runs,RECT rect,bool paint,CO
             SetTextColor(dc,piece.style&chat::MdLink?RGB(110,180,245):piece.style&chat::MdCode?RGB(220,190,160):color);
             TextOutW(dc,left+((piece.style&chat::MdCode)?Px(3):0),top,piece.text.c_str(),static_cast<int>(piece.text.size()));
             RecordGlyphs(dc,piece.text,left+((piece.style&chat::MdCode)?Px(3):0),top);
-            if(!piece.href.empty()&&SafeResponseLink(piece.href))responseLinks.push_back({{left,top,left+piece.width,top+piece.height},piece.href});
+            if(!piece.href.empty())responseLinks.push_back({{left,top,left+piece.width,top+piece.height},piece.href,!SafeResponseLink(piece.href)});
         }
         y+=ascent+descent+Px(4);line.clear();x=ascent=descent=0;
     };
-    for(const auto& run:runs) {
-        if((run.style&chat::MdImage)||((run.style&chat::MdLink)&&chat::ImageLink(run.href))) {
+    for(const auto& run:WorkspaceResponseRuns(runs)) {
+        if((run.style&chat::MdImage)||((run.style&chat::MdLink)&&SafeResponseLink(run.href)&&chat::ImageLink(run.href))) {
             if(!line.empty())flush();
             y+=ChatImagePreview(dc,run,{rect.left,y,rect.right,y},paint);continue;
         }
@@ -2769,11 +2841,8 @@ LRESULT CALLBACK PreviewProc(HWND window,UINT message,WPARAM wParam,LPARAM lPara
     }
     return DefWindowProcW(window,message,wParam,lParam);
 }
-void OpenWorkspacePreview(HTREEITEM item) {
-    const auto node=workspaceNodes.find(item);
-    if(node==workspaceNodes.end())return;
+void OpenWorkspacePreview(const std::filesystem::path& path) {
     std::error_code error;
-    auto path=node->second.path;
     if(!std::filesystem::is_regular_file(path,error))return;
     if(previewDocument&&previewDocument->path==path)return;
     if(!ConfirmPreviewChanges()) {
@@ -2822,6 +2891,10 @@ void OpenWorkspacePreview(HTREEITEM item) {
     UpdatePreviewScrollbars();
     InvalidateRect(previewWindow,nullptr,FALSE);
     SetFocus(image?previewWindow:previewEdit);
+}
+void OpenWorkspacePreview(HTREEITEM item) {
+    const auto node=workspaceNodes.find(item);
+    if(node!=workspaceNodes.end())OpenWorkspacePreview(node->second.path);
 }
 namespace {
 void UpdateDarkScrollbars(HWND target,HWND verticalWindow,HWND horizontalWindow) {
@@ -3456,7 +3529,14 @@ LRESULT CALLBACK WindowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
             return 0;
         }
         if(dragText){textEnd=HitChatText({GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)});dragText=false;ReleaseCapture();InvalidateRect(window,&layout.conversation,FALSE);if(HasTextSelection())return 0;}
-        if(PtInRect(&layout.conversation,point)&&!PtInRect(&layout.composer,point))for(const auto& link:responseLinks)if(PtInRect(&link.rect,point)){ShellExecuteW(window,L"open",link.href.c_str(),nullptr,nullptr,SW_SHOWNORMAL);return 0;}
+        if(PtInRect(&layout.conversation,point)&&!PtInRect(&layout.composer,point))for(const auto& link:responseLinks)if(PtInRect(&link.rect,point)) {
+            if(link.workspace) {
+                auto workspace=ResponseWorkspace();
+                if(chat::IsWorkspaceFile(workspace,link.href))OpenWorkspacePreview(workspace/link.href);
+                else ShowModalMessage(window,L"This file is no longer available in the workspace.",L"Workspace",MB_OK|MB_ICONINFORMATION);
+            }else ShellExecuteW(window,L"open",link.href.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+            return 0;
+        }
         break;
     }
     case WM_SETCURSOR: {

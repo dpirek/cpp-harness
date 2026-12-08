@@ -9,8 +9,9 @@ struct ToolAccess {
     bool powershell = true;
     bool computer = true;
     bool mcp = true;
+    bool workspaceFiles = true;
     bool operator==(const ToolAccess& other) const {
-        return powershell==other.powershell&&computer==other.computer&&mcp==other.mcp;
+        return powershell==other.powershell&&computer==other.computer&&mcp==other.mcp&&workspaceFiles==other.workspaceFiles;
     }
 };
 struct Config {
@@ -27,6 +28,7 @@ struct Config {
     int watchIntervalSeconds = 15;
     bool keepAwake = false;
     bool watchMode = false; // Runtime mode, never persisted.
+    bool workspaceFilesAvailable = false;
     ToolAccess toolAccess;
     std::vector<std::string> extraTools; // Runtime tool definitions; never persisted.
 };

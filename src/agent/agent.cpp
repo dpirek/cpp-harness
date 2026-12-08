@@ -2,6 +2,7 @@
 #include "tools/computer_tool.h"
 #include <algorithm>
 #include "tools/powershell_tool.h"
+#include "tools/workspace_file.h"
 #include "common/text_encoding.h"
 #include <nlohmann/json.hpp>
 #include "tools/mcp_client.h"
@@ -51,6 +52,9 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
     auto status=[&](const std::wstring& state){auto current=metrics;current.elapsedMs=GetTickCount64()-started;emit(UpdateKind::Status,CallActivity(current,state));};
     std::unique_ptr<McpClient> mcp;
     Config requestConfig=config;
+    requestConfig.workspaceFilesAvailable=!workspace.empty();
+    if(!config.watchMode&&config.toolAccess.workspaceFiles&&requestConfig.workspaceFilesAvailable)
+        requestConfig.systemPrompt+="\nUse workspace_file for direct reads, writes, and deletes in this chat's workspace. Pass paths relative to the workspace root. When mentioning created files, use Markdown links with workspace-relative destinations, for example [report.md](<reports/report.md>).";
     const auto& workingDirectory=workspace.empty()?directory:workspace;
     if(!config.watchMode&&config.toolAccess.mcp)try {
         mcp=std::make_unique<McpClient>(LoadMcpConfig(directory),workingDirectory,cancel,[&](const std::wstring& text){emit(UpdateKind::Diagnostic,text);});
@@ -86,6 +90,7 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
             if(cancel.IsCancelled()){result.reply.cancelled=true;break;}
             nlohmann::json output;
             std::wstring label=call.name=="powershell"?L"PowerShell":call.name=="computer"?L"Computer":L"Tool \u00b7 "+Wide(call.name);
+            if(call.name=="workspace_file")label=L"Workspace file";
             if(mcp&&mcp->HasTool(call.name))label=L"MCP \u00b7 "+Wide(mcp->Label(call.name));
             emit(UpdateKind::StepStart,L"Arguments\n\n"+ToolOutput(Wide(call.arguments)),label+L" \u00b7 Running \u00b7 0 tokens");
             std::wstring display,outcome;
@@ -99,6 +104,12 @@ AgentResult RunAgent(const Config& config,std::vector<Message> history,const std
                 (!config.toolAccess.mcp&&call.name.rfind("mcp_",0)==0)) {
                 ++totalTools;
                 output={{"error","This tool is disabled in Settings > Tool Access."}};
+            } else if(call.name=="workspace_file") {
+                ++totalTools;
+                if(!config.toolAccess.workspaceFiles||!requestConfig.workspaceFilesAvailable)
+                    output={{"error","Workspace file access is disabled or there is no active workspace."}};
+                else output=RunWorkspaceFile(workspace,nlohmann::json::parse(call.arguments,nullptr,false));
+                auto text=Wide(output.dump());Redact(text,key);output=nlohmann::json::parse(Utf8(text));
             } else if(mcp&&mcp->HasTool(call.name)) {
                 auto args=nlohmann::json::parse(call.arguments,nullptr,false);
                 if(!args.is_object())output={{"error","MCP tool arguments must be a JSON object."}};
